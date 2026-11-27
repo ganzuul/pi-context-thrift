@@ -35,11 +35,13 @@ import { buildSessionContext, getAgentDir, withFileMutationQueue } from "@earend
 import type { ExtensionAPI, ExtensionCommandContext, SessionEntry } from "@earendil-works/pi-coding-agent";
 
 import {
+  applyContextEstimateCorrection,
   applyEjection,
   buildCheckpointText,
   buildEvidencePrompt,
   collectCheckpoint,
   collectSpentIds,
+  contextPressureThreshold,
   describeEjection,
   EVIDENCE_SYSTEM_PROMPT,
   entryToJsonLine,
@@ -129,6 +131,11 @@ interface LiveState {
   epoch: number;
   /** true once session_shutdown tears down this runtime */
   disposed: boolean;
+  wireTools?: unknown[] | undefined;
+  pendingContextEstimate?: { modelKey: string; tokens: number } | undefined;
+  contextEstimateModelKey?: string | undefined;
+  contextEstimateFactor: number;
+  lastContextBudgetWarningModelKey?: string | undefined;
 }
 
 /**
@@ -235,6 +242,7 @@ export default function goldenContextExtension(pi: ExtensionAPI): void {
     ckptInFlight: false,
     epoch: 0,
     disposed: false,
+    contextEstimateFactor: 1,
   };
 
   /** Spent ids that the RENDERED golden can still justify: a spend recorded by an entry the
@@ -517,27 +525,87 @@ export default function goldenContextExtension(pi: ExtensionAPI): void {
     if (!state.cfg.enabled) return;
     adoptScope(ctx);
     const epoch = state.epoch;
-    // IN-FLIGHT compaction — "our own solution for when context is full": if the request
-    // about to go out crosses contextFullPct of the window, fold the covered history into
-    // a checkpoint RIGHT HERE (mid-run), then purge below. The evidence call is bounded
-    // (timeoutMs), so this can never wedge the request the way pi's summarizer can.
-    // Size from the KV-anchored estimate (measured last prompt + growth since) — NOT the
-    // raw chat window: the store keeps full message bodies that the purge keeps off the
-    // wire, so a history-based size would read "full" while the KV cache is mostly empty
-    // and force checkpoints in a loop (findings §14).
+    // IN-FLIGHT compaction — size from the KV-anchored, reserve-aware estimate (measured
+    // last prompt + growth since), NOT the raw chat window: the store keeps full message
+    // bodies that the purge keeps off the wire, so a history-based size would read "full"
+    // while the KV cache is mostly empty and force checkpoints in a loop (findings §14).
+    const sourceMessages = event.messages as AnyMessage[];
+    const projected = toLlmMessages(sourceMessages);
+    const tools = resolveToolLoadout(sourceMessages);
+    const toolsForEstimate = tools.length ? tools : (state.wireTools ?? []);
+    const toolSchemaBytes = Buffer.byteLength(JSON.stringify(toolsForEstimate), "utf8");
+    const currentRender = renderGoldenSection(state.entries, state.cfg);
+    const system = state.wireSystem
+      ? replaceGoldenSection(state.wireSystem, currentRender) ?? state.wireSystem
+      : spliceGoldenSection(state.runSystemPrompt ?? "", state.runGoldenRender ?? "", currentRender)
+        ?? state.runSystemPrompt ?? "";
+    const modelKey = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : "";
+    if (state.contextEstimateModelKey !== modelKey) {
+      state.contextEstimateModelKey = modelKey;
+      state.contextEstimateFactor = 1;
+      state.kvAnchor = undefined;
+      state.pendingContextEstimate = undefined;
+      state.lastContextBudgetWarningModelKey = undefined;
+    }
+
+    let spent = refresh();
+    let coverage = currentCoverage();
+    let res = applyEjection(sourceMessages, state.cfg, spent, coverage);
+    const rawPreflightTok = estimateContextSize(system, toLlmMessages(res.messages), state.kvAnchor, toolSchemaBytes);
+    const preflightTok = applyContextEstimateCorrection(
+      rawPreflightTok,
+      state.kvAnchor?.tokens ?? 0,
+      state.contextEstimateFactor,
+    );
+    // Include the prompt's tool schemas and preserve room for response generation. The KV
+    // anchor avoids recounting already-measured transcript; the measured correction factor
+    // learns any persistent chars/token or provider-overhead gap from the last real request.
+    let attemptedCheckpoint = false;
+    let didCheckpoint = false;
+    let pressureThreshold: number | undefined;
     if (state.cfg.autoCheckpoint && ctx.model?.contextWindow && ctx.model.contextWindow > 0) {
-      const projected = toLlmMessages(event.messages as never[]);
-      const estTok = estimateContextSize(state.runSystemPrompt ?? "", projected, state.kvAnchor);
-      if (estTok >= (ctx.model.contextWindow * state.cfg.contextFullPct) / 100) {
-        await commitCheckpoint(ctx, projected, { prefill: false, requireCompletedTurn: false, force: true }, epoch);
-        if (!isCtxActive(ctx, epoch)) return;
+      const window = ctx.model.contextWindow;
+      pressureThreshold = contextPressureThreshold(
+        window,
+        state.cfg.contextFullPct,
+        state.cfg.contextOutputReserveTokens,
+        state.cfg.contextSafetyMarginTokens,
+      );
+      if (preflightTok >= pressureThreshold) {
+        attemptedCheckpoint = true;
+        didCheckpoint = (await commitCheckpoint(ctx, projected, {
+          prefill: false, requireCompletedTurn: false, force: true,
+        }, epoch)) !== null;
+        if (!isCtxActive(ctx, epoch)) return; // session swapped/shut down mid-await
+        spent = refresh();
+        coverage = currentCoverage();
+        res = applyEjection(sourceMessages, state.cfg, spent, coverage);
       }
     }
-    const spent = refresh();
-    const coverage = currentCoverage();
-    // Nothing could possibly be pruned: no explicit spend, no coverage, AND auto-eject off.
-    if (spent.size === 0 && !state.cfg.autoEjectOldToolResults && !coverage) return;
-    const res = applyEjection(event.messages as never, state.cfg, spent, coverage);
+    const purgedMessages = toLlmMessages(res.messages);
+    const fullWireEstimate = Math.ceil((estimateContextChars(system, purgedMessages) + toolSchemaBytes) / 4);
+    const anchoredWireEstimate = estimateContextSize(system, purgedMessages, state.kvAnchor, toolSchemaBytes);
+    const wireEstimate = didCheckpoint
+      ? applyContextEstimateCorrection(fullWireEstimate, 0, state.contextEstimateFactor)
+      : Math.max(
+        applyContextEstimateCorrection(fullWireEstimate, 0, state.contextEstimateFactor),
+        applyContextEstimateCorrection(anchoredWireEstimate, state.kvAnchor?.tokens ?? 0, state.contextEstimateFactor),
+      );
+    if (modelKey && wireEstimate > 0) state.pendingContextEstimate = { modelKey, tokens: wireEstimate };
+    if (attemptedCheckpoint && pressureThreshold !== undefined && wireEstimate >= pressureThreshold) {
+      if (state.lastContextBudgetWarningModelKey !== modelKey) {
+        try {
+          ctx.ui.notify(
+            `golden: post-checkpoint estimate ${formatTokens(wireEstimate)} tok still exceeds the ` +
+            `${formatTokens(pressureThreshold)}-token input budget; this request may truncate`,
+            "warning",
+          );
+        } catch { /* UI unavailable; the measured status remains available */ }
+        state.lastContextBudgetWarningModelKey = modelKey;
+      }
+    } else {
+      state.lastContextBudgetWarningModelKey = undefined;
+    }
     // fire on any axis: collapsed outputs (ejected), stripped reasoning (DISTILL), or folded text
     if (res.ejected > 0 || res.reasoningStripped > 0 || res.textFolded > 0) return { messages: res.messages as never };
     // nothing changed this call
@@ -774,9 +842,12 @@ export default function goldenContextExtension(pi: ExtensionAPI): void {
         // response arrives, message_end replaces the estimate with the MEASURED size.
         const warmReq = buildWarmRequest(ctx, myEpoch);
         if (warmReq) {
-          const preChars = estimateContextChars(state.runSystemPrompt ?? "", toLlmMessages(liveMessages(ctx).filter((m) => m.role !== "system")));
-          const postChars = estimateContextChars(warmReq.system, warmReq.messages as never[]);
-          state.lastCkptStatus = `ckpt [${entry.seq}] · est ${formatTokens(Math.round(preChars / 4))}→${formatTokens(Math.round(postChars / 4))} tok`;
+          const toolBytes = Buffer.byteLength(JSON.stringify(warmReq.tools), "utf8");
+          const preChars = estimateContextChars(state.runSystemPrompt ?? "", toLlmMessages(liveMessages(ctx).filter((m) => m.role !== "system"))) + toolBytes;
+          const postChars = estimateContextChars(warmReq.system, warmReq.messages as never[]) + toolBytes;
+          const preTok = Math.ceil((preChars / 4) * state.contextEstimateFactor);
+          const postTok = Math.ceil((postChars / 4) * state.contextEstimateFactor);
+          state.lastCkptStatus = `ckpt [${entry.seq}] · est ${formatTokens(preTok)}→${formatTokens(postTok)} tok`;
           state.lastCkptMeasured = false;
           ctx.ui.setStatus?.("golden", state.lastCkptStatus);
           if (opts.prefill) await attemptWarm(ctx, warmReq, myEpoch);
@@ -844,7 +915,8 @@ export default function goldenContextExtension(pi: ExtensionAPI): void {
     }
     if (!isCtxActive(ctx, epoch)) return { cancel: true };
     const branchEntries = (event as { branchEntries?: SessionEntry[] }).branchEntries ?? ctx.sessionManager.getBranch();
-    const messages = toLlmMessages(buildSessionContext(branchEntries as never).messages as unknown as AnyMessage[]);
+    const branchMessages = buildSessionContext(branchEntries as never).messages as unknown as AnyMessage[];
+    const messages = toLlmMessages(branchMessages);
 
     // pi's "threshold" reason is produced by its history-based sizing: stale
     // pre-compaction usage on kept entries, or chars/4 over the raw chat window when
@@ -855,10 +927,27 @@ export default function goldenContextExtension(pi: ExtensionAPI): void {
     // "overflow" (the engine itself refused) always proceed — real intent, real need.
     if ((event as { reason?: string }).reason === "threshold") {
       const window = ctx.model?.contextWindow ?? 0;
-      const anchored = estimateContextSize(state.runSystemPrompt ?? "", messages, state.kvAnchor);
-      if (window > 0 && anchored * 100 < window * state.cfg.contextFullPct) {
+      const tools = resolveToolLoadout(branchMessages);
+      const toolsForEstimate = tools.length ? tools : (state.wireTools ?? []);
+      const toolSchemaBytes = Buffer.byteLength(JSON.stringify(toolsForEstimate), "utf8");
+      const currentRender = renderGoldenSection(state.entries, state.cfg);
+      const system = state.wireSystem
+        ? replaceGoldenSection(state.wireSystem, currentRender) ?? state.wireSystem
+        : state.runSystemPrompt ?? "";
+      const anchored = applyContextEstimateCorrection(
+        estimateContextSize(system, messages, state.kvAnchor, toolSchemaBytes),
+        state.kvAnchor?.tokens ?? 0,
+        state.contextEstimateFactor,
+      );
+      const threshold = contextPressureThreshold(
+        window,
+        state.cfg.contextFullPct,
+        state.cfg.contextOutputReserveTokens,
+        state.cfg.contextSafetyMarginTokens,
+      );
+      if (window > 0 && anchored < threshold) {
         if (process.env.PI_GOLDEN_DEBUG) {
-          try { ctx.ui.notify(`golden: cancelled pi threshold compaction — KV-anchored ${anchored} tok < ${state.cfg.contextFullPct}% of ${window}`, "info"); } catch { /* UI absent */ }
+          try { ctx.ui.notify(`golden: cancelled pi threshold compaction — KV-anchored ${Math.round(anchored)} tok < ${Math.round(threshold)}-token budget threshold`, "info"); } catch { /* UI absent */ }
         }
         return { cancel: true };
       }
@@ -914,10 +1003,19 @@ export default function goldenContextExtension(pi: ExtensionAPI): void {
       ? (m.usage.input ?? 0) + (m.usage.cacheRead ?? 0) + (m.usage.cacheWrite ?? 0)
       : 0;
     if (promptTok > 0) {
+      const modelKey = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : "";
+      const pending = state.pendingContextEstimate;
+      if (pending && pending.modelKey === modelKey && pending.tokens > 0) {
+        const observedFactor = promptTok / pending.tokens;
+        // Bound adaptation so one anomalous usage report cannot permanently over-trigger compaction.
+        state.contextEstimateFactor = Math.max(state.contextEstimateFactor, Math.min(2, observedFactor));
+      }
+      state.pendingContextEstimate = undefined;
       state.kvAnchor = {
         tokens: promptTok,
         ts: m.timestamp ?? Date.now(),
-        systemChars: Buffer.byteLength(state.runSystemPrompt ?? "", "utf8"),
+        systemChars: Buffer.byteLength(state.wireSystem ?? state.runSystemPrompt ?? "", "utf8"),
+        toolSchemaBytes: Buffer.byteLength(JSON.stringify(state.wireTools ?? []), "utf8"),
       };
     }
     if (!state.lastCkptStatus || state.lastCkptMeasured) return;
@@ -932,6 +1030,7 @@ export default function goldenContextExtension(pi: ExtensionAPI): void {
   pi.on("before_provider_request", (event) => {
     dumpRequest("agent", event.payload);
     const p = event.payload as { messages?: { role?: string; content?: unknown }[]; tools?: unknown[] } | undefined;
+    if (Array.isArray(p?.tools)) state.wireTools = p.tools;
     const first = p?.messages?.[0];
     if (first && (first.role === "system" || first.role === "developer")
       && typeof first.content === "string" && first.content

@@ -4,10 +4,25 @@
 harness.** Evicts thinking and tool output while waiting for the user, replaced by short
 inferred evidence.
 
-> **Status: alpha** (`v0.2.0-alpha.2`) — verified against pi **0.86.1** (real wire-level
+> **Status: alpha** (`v0.3.0-alpha.1`) — verified against pi **0.86.1** (real wire-level
 > checks: prefill is a byte-exact prefix of the next request, takeover compaction entries,
 > loader acceptance). Expect API drift on future pi releases — see
 > [Known limitations](#known-limitations-alpha).
+>
+> **v0.3 adds a switchable "platonic" compaction mode** (default). It replaces transcript
+> replay with a gated task model grounded in the
+> [Platonic Representation Hypothesis](https://arxiv.org/html/2405.07987v5). Set
+> `PI_GOLDEN_MODE=legacy` for the v0.2 semantics — see [Platonic mode](#platonic-mode-v03).
+
+## Milestone (2026-11-26)
+
+A real pi session completed an end-to-end task with platonic mode active: **238 turns,
+final `stopReason: stop`** — no truncation and no compaction loop. The agent used
+`golden_recall` ×16, `golden_remember` ×5 and `golden_compact` ×6; when compaction reported
+a blocked gate it accepted the no-op and continued working. It finished with its type check
+and smoke test both passing. This is the first completed task under the telemetry +
+self-regulation design. Caveat: knowledge-mode compaction still no-ops on qwen27b when its
+evidence summary comes back empty.
 
 ## What it does
 
@@ -35,8 +50,71 @@ Three triggers, one machinery (`commitCheckpoint`):
 | trigger | when |
 |---|---|
 | **idle** | `agent_settled` — after each finished turn (+ warm prefill) |
-| **in-flight** | the `context` hook — when the **measured** context (last response's KV usage + growth since) crosses `contextFullPct` (default **80 %**) of the model window, fold *before the request goes out*, mid-run included |
-| **takeover** | `session_before_compact` — `/compact` (and any pi compaction entry point) runs **our** compaction instead of pi's summarizer; pi's `threshold` triggers are re-verified against the measured size first and **cancelled when the window isn't actually near full** (`manual` and `overflow` always proceed) |
+| **in-flight** | the `context` hook — when the estimated post-ejection prompt crosses `contextFullPct` (default **80 %**) or would leave less than the configured response reserve + safety margin, fold before the request goes out |
+| **takeover** | `session_before_compact` — `/compact` (and any pi compaction entry point) runs **our** compaction instead of pi's summarizer; pi's `threshold` triggers are re-verified against the KV-anchored, reserve-aware estimate (`manual` and `overflow` always proceed) |
+
+## Platonic mode (v0.3)
+
+The legacy compressor replayed user/reply text into the `<golden>` section and appended a
+model-written evidence line. When the local model returned an empty evidence line (observed
+**7/7 checkpoints** in one session), coverage purge still ejected every tool result — the
+reader model then saw a handle like *"consumed into later work"* with no way to recover the
+output. That is an information-transport failure, which reads as a discontinuity.
+
+Platonic mode treats the writer and reader as two views of one underlying task state (the
+"platonic representation"). Compaction is a **gate**, not a blind rewrite:
+
+- **Facts, not replay.** Each checkpoint stores dense, self-contained facts with stable ids
+  and refs (tool ids, paths). The rendered section is an append-only task model; the oldest
+  facts fold into a tail digest, so folding never oscillates.
+- **Kernel alignment.** A deterministic lexical+ref kernel `K(a,b)` defines similarity; the
+  paper's mutual-kNN score compares transcript evidence with the transported facts. Purge is
+  allowed only when alignment clears `minAlignment` and every tool output has a verbatim
+  off-wire payload. A failed gate commits nothing and purges nothing.
+- **Two operators.** The gated path above is for idle/below-threshold turns. When the window
+  is actually full, an **emergency fold** takes over: no gate, no evidence call, all reasoning
+  stripped, all but a tiny tail of tool outputs collapsed to recall handles, escalating
+  through three levels until the request fits. every output is still captured verbatim
+  off-wire first. This is deliberately the aggressive "harness-style" compaction — a gate
+  that blocks compaction at the boundary only guarantees truncation (FINDINGS §20).
+- **Resolvable handles.** Ejected outputs get a handle carrying a fact id and a recall key:
+  `[golden] bash #a1b2c3d4 → F1x… (ckpt 4, 2048B); recall('a1b2c3d4')`.
+- **Self-regulation.** Every request gets a short `<context-status>` note at the *tail* of
+  the wire messages (never in the system prefix, so the KV cache stays warm): window,
+  measured usage, estimated wire size, last checkpoint, off-wire payload count, and an
+  explicit rule — call `golden_compact` when high, pin verified facts when healthy. The
+  model uses `golden_remember` to pin a confirmed fact without re-reading the same file
+  again. `golden_compact` supports `mode=knowledge|emergency`, is idempotent and has a
+  15 s cooldown.
+- **Evidence call** runs with `reasoning:"off"` and a dense tagged-fact contract (the task is
+  extraction, not thinking).
+
+| env | effect |
+|---|---|
+| `PI_GOLDEN_MODE=platonic` (default) | v0.3 gated task model, `golden_recall` tool |
+| `PI_GOLDEN_MODE=legacy` | v0.2 transcript replay, `commit_decision` tool |
+
+New config keys (under the `platonic` object in `config.json`):
+
+| key | default | meaning |
+|---|---|---|
+| `alignmentK` | `3` | k in the mutual-kNN alignment metric |
+| `minAlignment` | `0.5` | gate floor; a lower score blocks compaction (nothing is purged) |
+| `summaryMinLines` | `1` | minimum tagged summary lines |
+| `maxFactLines` | `60` | rendered fact lines before oldest fold into a digest |
+| `maxFactLineChars` | `300` | per-fact render cap |
+| `emergencyBudgetPct` | `50` | fire the emergency fold at this % of the window |
+| `emergencyTailResultChars` | `2000` | even a protected tail result is clipped to this many chars |
+| `emergencyEstimateSafety` | `2.5` | safety multiplier on the chars/4 estimate (code counts ~2.5–3 chars/token) |
+| `compactCooldownMs` | `15000` | minimum gap between model-triggered `golden_compact` calls |
+
+New commands/tools: `/golden-alignment` (last gate score and paired facts), `golden_recall`
+(verbatim output of an ejected tool result), `golden_remember` (pin a verified durable fact),
+`golden_compact` (model-triggered compaction, `mode=knowledge|emergency`). `/golden-status`
+also reports alignment.
+
+See [FINDINGS.md §19–22](FINDINGS.md) for the diagnoses and formal grounding, and
+[PATHS-NOT-TAKEN.md](PATHS-NOT-TAKEN.md) for fixes we are considering but have not implemented.
 
 ## Install
 
@@ -57,8 +135,11 @@ manual (no package manager) — copy the extension into your agent dir:
 
 ```sh
 mkdir -p ~/.pi/agent/extensions/golden-context
-cp golden-context.ts ~/.pi/agent/extensions/golden-context/index.ts
-cp golden-core.ts    ~/.pi/agent/extensions/golden-context/
+cp index.ts            ~/.pi/agent/extensions/golden-context/index.ts
+cp golden-core.ts      ~/.pi/agent/extensions/golden-context/
+cp golden-context.ts   ~/.pi/agent/extensions/golden-context/
+cp platonic-core.ts    ~/.pi/agent/extensions/golden-context/
+cp platonic-context.ts ~/.pi/agent/extensions/golden-context/
 ```
 
 Optional — install the documented defaults (otherwise built-in defaults apply):
@@ -114,9 +195,11 @@ defaults it to `enabled: true`.
 ### What changes when it's disabled
 
 - **No pi auto/threshold/overflow compaction.** Timing is governed by this extension:
-  idle checkpoints after each turn, plus the in-flight fold at `contextFullPct`
-  (default 80 % of the window) — so the request stays under pi's `max_tokens` clamp by
-  construction.
+  idle checkpoints after each turn, plus an in-flight fold at the earlier of
+  `contextFullPct` (default 80 %) or the output-reserve boundary. The preflight estimate
+  includes the active tool schemas and is calibrated upward from measured prompt usage;
+  if a fold still cannot fit the budget, the extension warns that the request may truncate.
+  Tokenizer/provider behavior can still vary, so overflow handling remains important.
 - **`/compact` still works** — the `session_before_compact` takeover supplies a
   golden-based compaction result (or reports *"Compaction cancelled"* when the last
   checkpoint already covered everything).
@@ -148,7 +231,9 @@ built-in defaults.
 |---|---|---|
 | `enabled` | `true` | master switch (`false` = full no-op) |
 | `autoCheckpoint` | `true` | run checkpoints (idle + in-flight) automatically |
-| `contextFullPct` | `80` | % of the model window (measured, KV-anchored size) that triggers the in-flight fold |
+| `contextFullPct` | `80` | % of the model window that triggers the in-flight fold |
+| `contextOutputReserveTokens` | `8192` | tokens reserved for response generation before the in-flight fold |
+| `contextSafetyMarginTokens` | `2048` | additional headroom for token-estimation error and provider prompt overhead |
 | `takeoverCompaction` | `true` | `/compact` & pi triggers run our compaction (set `false` to A/B against pi's built-in behavior) |
 | `checkpointPolicy` | `"with-tools"` | only checkpoint turns that made tool calls (`"always"` = every turn) |
 | `summaryMaxTokens` / `summaryTargetTokens` | `512` / `128` | evidence call caps |
@@ -221,7 +306,8 @@ Design rationale, reproduction recipes, and every verified assumption:
 ## Development & tests
 
 ```sh
-node test/run.mjs          # offline suite — no GPU, no model, no pi startup (180 checks)
+node test/run.mjs          # legacy-mode offline suite — no GPU/model/pi startup (191 checks)
+node test/platonic.mjs     # platonic-mode core + adapter suite (101 checks, incl. gate + overflow e2e)
 ./test/scope-e2e.sh        # real pi, same directory, no GPU: proves per-session golden
                            # negative control: SCOPE_OVERRIDE=cwd ./test/scope-e2e.sh must FAIL
 ./test/replay.sh [arm]     # drives REAL pi over RPC against a mock backend

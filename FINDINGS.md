@@ -755,3 +755,354 @@ asserts payload==storage entry counts and zero fold-label leakage — green in a
 
 **Invariant (policy):** golden-context never mutates session storage; all folding is wire-only;
 `/export` parity is structural, not emergent. Any future size fix must stay wire-side.
+
+## 18. Near-full response headroom (2026-11-22)
+
+**Symptom:** a 64k-context run reported a checkpoint estimate of `45.9k` after folding but
+`62.7k` measured on the following request, then ended with "Response was truncated before
+completion." The estimate left far less room for generation than intended.
+
+The old in-flight estimate counted system/message text but omitted tool schemas, while the
+chars/4 estimate can still diverge from provider token usage. The exact contribution of each
+source in this run is unverified; `PI_GOLDEN_DUMP` plus the next measured usage is the way to
+attribute the remaining gap.
+
+**Fix:** the preflight now includes serialized tool-schema bytes, uses a measured correction
+factor learned per model from the prior request (bounded at 2x), and fires at the earlier of
+`contextFullPct` or the input-budget boundary. Defaults reserve 8,192 tokens for generation
+plus 2,048 tokens of safety margin. At a 64k window and the default 80% threshold, compaction
+starts at 51.2k estimated input (the 80% threshold is stricter than the 53,760-token reserve
+boundary). The takeover threshold gate uses the same budget. If the post-fold estimate still
+exceeds the input budget, the extension surfaces a warning rather than implying the fold made
+enough room.
+
+**Verification:** offline regression coverage includes the reported 45.9k→62.7k undercount,
+large tool schemas, output reserve math, and the existing stale-history suppression. The
+estimate remains a preflight, not a provider-side tokenization guarantee; inspect the exact
+wire payload and actual usage when a provider still diverges.
+
+## 19. Context discontinuity, and the platonic-representation rewrite (2026-11-26)
+
+**Symptom.** In `pi-session-2026-11-26T09-44-37-712Z_…html` the local model (qwen27b via
+llama-swap) repeatedly reported that tool output was "ejected into golden" and that it could
+not see the result, and that golden checkpoints had "corrupted the context". It re-ran the
+same weather search and re-listed `~/labware` several times. The user's framing: compaction
+was supposed to do knowledge work (more processing → more clarity), but the compacted
+context behaved like a non-convergent thermodynamic system.
+
+**Root cause (verified, not a hypothesis).** Decoded the export's base64 session payload and
+cross-checked the on-disk golden store for that session
+(`~/.pi/agent/golden-context/sessions/01a2173e-…/golden.jsonl`):
+- **7/7 checkpoints have an empty `[evidence]` body.** `callEvidenceSummary()` merely slices
+  the summary text and never validates it; `commitCheckpoint()` only rejects a completely
+  empty `text`, which never happens because user/reply lines are present. The evidence call
+  on the small local model returned no text and the failure was silent.
+- **No checkpoint stores any tool output.** `buildCheckpointText()` keeps user text, reply
+  text, tool-call lines and the summary — never `[tool-output]`. Coverage purge therefore
+  destroyed every tool result with zero information transported into the visible golden.
+- The handle template (`"consumed into later work"`) named no checkpoint, fact or recall path.
+- Checkpoints were timestamp bands, not turns: the Helsinki weather reply was folded into
+  checkpoint `[1]` about Anthropic data centres, and repeated user nudges (`[user] .`) were
+  replayed verbatim. The preamble called this "authoritative decisions; do not re-derive",
+  which the model correctly distrusted.
+- Across other stores, ~30–50 % of checkpoints have empty summaries; the failure is systemic
+  for the local model, not a one-off.
+
+Empty evidence means **zero mutual information** between the writer's observation of a tool
+result and the reader's projection of it — the discontinuity is an information-transport
+failure, not a token-budget failure. The uncommitted sizing work (§18) was unrelated.
+
+**Formal grounding.** Huh et al., *The Platonic Representation Hypothesis*
+([arXiv:2405.07987v5](https://arxiv.org/html/2405.07987v5)): a representation is characterised
+by its kernel `K(a,b)=⟨f(a),f(b)⟩`, alignment by mutual k-nearest-neighbour overlap over paired
+observations (their Eq. 11), and converged representations are projections of one underlying
+reality `P(Z)` rather than copies of one another. §6 caps alignment by the mutual information
+between projections when either is lossy; §3/§5 favour task-general, information-dense
+representations (their Fig. 9: denser captions → higher alignment). Applied here: the writer
+and reader are two modalities observing the same task state; the golden must preserve the
+*relational structure* of that state, and compaction must be gated on successful transport.
+
+**Rewrite (v0.3.0-alpha.1, A/B via `PI_GOLDEN_MODE`).**
+- `platonic-core.ts`: facts with canonical ids/refs; deterministic lexical+ref kernel;
+  mutual-kNN alignment (Eq. 11); strict summary validation; a compaction gate that blocks
+  purge unless (a) the summary is dense/tagged, (b) every tool result has a verbatim off-wire
+  payload, and (c) alignment clears the floor; append-only fact render with a tail digest;
+  recall-bearing handles; an idempotent fact fingerprint.
+- `platonic-context.ts`: adapter reusing the §14/§17/§18 wire machinery; evidence call with
+  `reasoning:"off"`; stores `facts`/`payloads`/`gate` per checkpoint; `golden_recall` tool and
+  `/golden-alignment` command. Legacy path is untouched (`PI_GOLDEN_MODE=legacy`).
+- `index.ts` is now the package entry and dispatches between the two modes.
+
+**Verification:** `node test/platonic.mjs` — **41 passed, 0 failed**, including kernel
+properties, Eq. 11 alignment on paired vs unpaired observations, gate blocking of empty
+evidence and missing payloads, stable-prefix render/digest, resolvable handles, and an
+end-to-end adapter turn proving empty evidence writes no store line while a dense summary
+commits facts + verbatim payload + gate result. `node test/run.mjs` — **176 passed, 0 failed**
+(legacy behaviour preserved).
+
+**Open:** the alignment floor (`minAlignment: 0.5`) and `k=3` are principled defaults, not
+empirically tuned; the real local-model evidence call still needs a live replay to confirm
+`reasoning:"off"` reliably yields tagged text on qwen27b. The paper's PMI kernel
+(`K_PMI`, Eq. 5–7) is the natural next refinement if the lexical kernel proves too coarse.
+
+## 20. Two-tier compaction: the knowledge gate is wrong at a full window (2026-11-26)
+
+**Symptom.** `pi-session-2026-11-26T13-31-36-966Z_…html` (cwd `/home/nos/labware/energy-label`)
+ends at entry #39 with a single backtick — a truncated assistant turn. The scoped store
+directory `~/.pi/agent/golden-context/--home-nos-labware-energy-label--/` was created but
+contains **no `golden.jsonl`**: not one checkpoint was ever committed in the whole session.
+
+**Root cause.** Both the in-flight `context` hook and the `session_before_compact` takeover
+called the SAME conservative `commitCheckpoint`. Its gate blocks on empty/invalid evidence;
+with qwen27b returning no summary text there was nothing to commit, so:
+- no checkpoint → no coverage → no tool-result purge;
+- `session_before_compact` returned `{ cancel: true }` on a null entry — cancelling the only
+  compaction path available (pi's own is disabled in settings);
+- the wire kept growing until the provider truncated the response.
+
+Conservatism is correct when there is room to think, but at the window boundary it is a
+failure: a gate that refuses to compact exactly when compaction is required guarantees
+overflow. Coding harnesses switch operators there.
+
+**Fix — two distinct operators.**
+- **Knowledge compaction** (idle / below threshold): unchanged gated path — dense tagged
+  facts, mutual-kNN alignment, verbatim payload transport. Skipping it is safe.
+- **Emergency compaction** (preflight ≥ pressure threshold, or takeover after a gate block):
+  a separate, aggressive operator. It runs no evidence call and no gate; `buildEmergencyFacts`
+  deterministically extracts the turn's skeleton; `emergencyFold` captures *every* tool output
+  verbatim off-wire, strips ALL reasoning, collapses tool results outside the protected tail
+  to recall handles, and folds old dialogue text. Three progressive levels
+  (`{tailTools:2,tailMessages:8} → {1,4} → {0,2}`) escalate until the wire estimate clears
+  the budget. The emergency checkpoint records `gate.allow:false` with an explicit reason, so
+  knowledge and emergency entries are distinguishable in the store and `/golden-status`.
+- The emergency commit also records spend + payloads, so on later requests the normal spend
+  path keeps those results collapsed — the fold self-stabilises instead of re-expanding.
+- Takeover no longer cancels merely because the knowledge gate blocked; it falls through to
+  the emergency operator.
+
+**Verification.** `node test/platonic.mjs` — **70 passed, 0 failed**, including: emergency
+facts without a model call; every output captured off-wire; all reasoning stripped (including
+the live reply); level 0 keeps the last two tool results, level 2 collapses all of them;
+escalation removes strictly more bytes; and an end-to-end context-hook turn with a tiny window
+and empty evidence that nonetheless returns folded messages and commits an emergency
+checkpoint with verbatim payload and deterministic facts. `node test/run.mjs` — **176 passed,
+0 failed**; loader probe — 0 errors.
+
+**Open:** the emergency thresholds are the existing `contextFullPct`/reserve values; whether
+a dedicated (lower) emergency trigger is needed on 8 GB local windows is a live-tuning
+question. The user tests manually, so no replay was run for this fix.
+
+## 21. Why §20's emergency fold still let a 75k-token request through (2026-11-26)
+
+**Symptom.** After §20 was installed, the same project still produced
+`request (75154 tokens) exceeds the available context size (64000 tokens)`, alongside the
+knowledge-gate warning. The store for the scope had **24 emergency checkpoints** — so the
+emergency operator *was* firing; it simply was not effective.
+
+**Root causes (three, all verified against the re-exported session and store):**
+1. **Oversized protected results.** Emergency level 0 keeps the last two tool results
+   verbatim. In this session those were **51,294 and 30,285 chars** (~20k tokens alone).
+   With a 37.8k-char rendered golden section (141 facts from those 24 checkpoints) plus
+   system/tool schemas, the "folded" request was still ~50k–75k tokens. A fixed tail count
+   cannot bound a request when one result is 51k chars.
+2. **Anchor-hidden pressure + wrong escalation metric.** Level selection used
+   `estimateContextSize` (anchor + delta since anchor). The anchor can make a huge
+   transcript look small; the loop therefore stopped at level 0. The chars/4 estimate
+   undercounted this code-heavy traffic by ~3× (16.5k estimated vs 75k reported).
+3. **The fold result was discarded.** `context` only returned `{messages}` when
+   `ejected > 0 || reasoningStripped > 0`. Clipping an oversized *protected* result is
+   counted as `trimmed`, not `ejected`, and there were no thinking blocks left — so pi
+   received `undefined` and sent the original 51k-char body.
+
+**Fix.**
+- `emergencyFold` now clips any protected tail result longer than
+  `emergencyTailResultChars` (default 2000) to a head/tail excerpt with a `golden_recall`
+  pointer; the complete body is already in `payloads`. New `trimmed` counter.
+- Emergency trigger uses `max(anchor-based preflight, full-wire chars/4 × safety)`.
+  New `emergencyEstimateSafety` (default **2.5**, from the observed ~3× undercount) and
+  `emergencyBudgetPct` (default **50** of the window, i.e. 32k on a 64k model) fire well
+  before the provider limit. Level escalation is now sized from the **full wire**, not
+  the anchor delta.
+- Render defaults tightened: `maxFactLines 120→60`, `maxFactLineChars 600→300` (the 24
+  emergency checkpoints otherwise rendered a 37.8k-char section that grew without bound).
+- `context` returns folded messages whenever an emergency fold ran, regardless of which
+  counter changed — so a clip can never be silently dropped again.
+
+**Verification.** `node test/platonic.mjs` — **78 passed, 0 failed**, including a 51k-char
+result on a 64k window: clipped to <2.2k chars with a recall pointer, full 51k text stored
+off-wire, estimated wire under half the window, and an emergency checkpoint committed.
+`node test/run.mjs` — **176 passed, 0 failed**; loader probe — 0 errors.
+
+**Open:** `emergencyEstimateSafety: 2.5` is calibrated from one local-model incident; the
+user tests manually, so the live 64k session needs a re-run to confirm the request now fits.
+
+## 22. Emergency became permanent — the agent went blind (2026-11-26, same session)
+
+**Symptom.** The next export ends with the model in a verification spiral: "tool outputs are
+coming back as golden handles… the actual output isn't showing", `golden_recall` returns
+short/odd text, and it keeps re-checking the same pi API signatures. The tools stopped
+helping rather than overflowing the window.
+
+**Verified state.** The scope store had **76 emergency checkpoints in ~2 hours**, each
+covering ~1 new message and repeating the accumulated payload index (30 MB on disk). The
+`<golden>` section carried 197 "facts" that were mostly raw tool-output excerpts, rendered
+as if they were durable decisions. Handles read `ckpt 0` / `unlinked`.
+
+**Root causes.**
+1. **Permanent emergency.** The trigger used `max(anchor preflight, full-wire estimate)`.
+   The anchor recorded past prompts of ~50k tokens, so `preflight` alone cleared the
+   emergency budget on *every subsequent request* — the fold never switched off.
+2. **All recent outputs folded.** The most aggressive emergency level (`tailTools: 0`)
+   collapsed *every* tool result, including the model's own freshest ones; the `context`
+   hook then returned those handles to the agent. A model that cannot see its own tool
+   results cannot work, so it re-verified the same facts indefinitely.
+3. **Noise masquerading as knowledge.** `buildEmergencyFacts` produced "facts" from every
+   user/chatter/tool line and marked them as durable; 197 of them filled the rendered
+   section without carrying decisions.
+4. **`golden_recall` was unusable in practice.** It capped replies at 30k chars (the test
+   payload was 51k), matched by loose prefix (returning an old 551-char body for
+   `EagnySlc`), and its own output was then clipped by the emergency fold.
+
+**Fix.**
+- Emergency trigger uses **current full-wire estimate only**; the KV anchor no longer
+  latches it on. Emergency is a recovery, not a mode.
+- The newest two tool results are **always** kept visible at every level; only bodies over
+  `emergencyTailResultChars` are clipped (head/tail + recall pointer), and a
+  `golden_recall` result is never clipped or collapsed at all. Handles now carry the real
+  checkpoint seq and resolve to fresh facts instead of `unlinked`.
+- Every emergency-derived fact is marked `source.emergency`; `renderPlatonic` collapses them
+  into one pointer line ("N raw tool output(s) captured off-wire") rather than rendering
+  them as durable decisions.
+- Payloads are stored **once** in the append-only index (deduped against already-known
+  ids) instead of being copied into every checkpoint — stops the 30 MB fan-out.
+- `golden_recall` prefers exact id, then unambiguous prefixes, returns a clear header with
+  the full body (cap raised to 200k chars), and its tool result is exempt from folding.
+
+**Verification.** `node test/platonic.mjs` — **81 passed, 0 failed**, including: freshest
+two tool results stay verbatim even at the most aggressive level; older results still get
+resolvable handles with the real seq; emergency facts render as one pointer line; a 51k-char
+payload round-trips through `golden_recall` with a clear header and no clipping.
+`node test/run.mjs` — **176 passed, 0 failed**.
+
+**Open:** the user tests manually; the real 64k session should be resumed to confirm the
+agent can now see its own outputs and stops re-verifying.
+
+## 23. Self-regulation: telemetry + explicit memory (2026-11-26)
+
+**Observation.** The next export (398 turns) confirmed the recall/handle fixes: `golden_recall`
+returned clear headers and full bodies (1,222 and 30,057 chars), and the "everything is a
+handle" complaint disappeared. The model still looped re-verifying the same `ExtensionAPI`
+and `ExtensionUIContext` declarations (#375–392) and ended with `stop=length` on a
+one-character response (#397). Cause: the durable golden section was nearly empty (all
+emergency facts are raw and collapsed to one pointer line), so nothing told the model what
+it had already settled — and nothing told it where it was in the context window.
+
+**Implemented (user chose options 1 and 2).**
+- `contextStatusText` (pure, in `platonic-core.ts`) builds a compact `<context-status>`
+  note: window, measured usage, estimated wire tokens and percent, last checkpoint,
+  off-wire payload count, emergency state, and an explicit decision rule (compact when
+  high/critical; pin verified facts with `golden_remember` when healthy). It is appended
+  as a harness-authored **user note at the message tail** in the `context` hook, never
+  as a system section — a changing system prefix would bust the KV cache every turn.
+- `golden_remember` tool: validates a dense, self-contained `[fact]/[open]/[conflict]/
+  [superseded]` line and commits it as a durable fact, returned with its fact id. This
+  gives the model a way to stop re-deriving verified API details.
+
+**Paths not taken.** Considered but deliberately unimplemented options are recorded in
+[PATHS-NOT-TAKEN.md](PATHS-NOT-TAKEN.md) — notably the PMI/embedding kernels, a model-triggered
+`golden_compact` tool, emergency-checkpoint spam suppression, and a scalar
+"free-energy" metric. Each entry states its trigger and risk.
+
+**Correction (same day).** The first telemetry draft told the model to "call
+`golden_compact`" — a tool that lives only in `PATHS-NOT-TAKEN.md`. The model tried to call
+it, failed, and spent a turn saying *"Since I can't call the non-existent golden_compact
+tool, I'll proceed with the work"* — exactly the wasted turn warned about. The instruction
+now names only tools that exist: compaction is automatic; the model should stop re-verifying
+and pin facts with `golden_remember`. Tests assert the telemetry never mentions
+`golden_compact`.
+
+**Verification.** `node test/platonic.mjs` — **90 passed, 0 failed** at this stage,
+including telemetry thresholds (OK/HIGH/CRITICAL), tail-note injection through the real
+hook, and `golden_remember` committing a durable fact. `node test/run.mjs` — **176 passed,
+0 failed**.
+
+## 24. `golden_compact`: make the tool real instead of removing the instruction (2026-11-26)
+
+**Decision.** The model's *"Since I can't call the non-existent golden_compact tool…"*
+line showed the mismatch was caused by our prompt, not by the model. Rather than deleting
+the instruction, the user chose to implement the tool: if the harness tells the model to
+call something, that something must exist.
+
+**Implementation.**
+- Registered `golden_compact` with `mode=knowledge|emergency` (default knowledge).
+  Knowledge runs the gated evidence pass and reports the gate decision; emergency runs the
+  aggressive fold with no evidence call. Both report seq, fact count and payload count.
+- **Idempotence:** `commitCheckpoint` returns null when every message in the plan is
+  already covered by the newest checkpoint's `keepTs` — a repeated call appends nothing.
+- **Cooldown:** `compactCooldownMs` (default 15,000) prevents one checkpoint per retry;
+  in-flight checkpoints also return a no-op. No-op responses state the reason.
+- Telemetry again names `golden_compact(mode=knowledge|emergency)` at HIGH/CRITICAL — now
+  guaranteed to resolve to a registered tool. Healthy turns continue to advise only
+  `golden_remember`.
+
+**Verification.** `node test/platonic.mjs` — **97 passed, 0 failed**, including tool
+registration, knowledge mode committing a checkpoint, cooldown no-op on an immediate
+second call, emergency mode succeeding with an empty evidence call, and an emergency
+checkpoint carrying the gate marker and verbatim payload. `node test/run.mjs` — **176
+passed, 0 failed**; pi loader — 0 errors.
+
+**Open:** the cooldown is per-adapter, not shared with the automatic in-flight trigger;
+a live session may still call the tool and auto-fold in the same turn. The user tests
+manually.
+
+## 25. "It's not in my tool list" — frozen tool sets in long-lived sessions (2026-11-26)
+
+**Symptom.** After `golden_compact` was implemented, the model reported that it was
+"usable" but absent from its tool list — another prompt/tool mismatch.
+
+**Verified.** pi's real loader registers all three tools from `index.ts`
+(`golden_recall`, `golden_remember`, `golden_compact`) with zero load errors. The exported
+session's tool snapshot, however, contains **only `golden_recall`** — that session began
+before the other two tools were added. pi fixes the tool list at session/agent start;
+telemetry is generated live on every request. So the tail note could name a tool the
+session had never seen.
+
+**Fix.** Telemetry now consults `pi.getActiveTools()` and only names tools in the active
+list. For a stale session it falls back to "compaction is automatic; record verified facts
+in your reply" and never names `golden_compact`/`golden_remember`. The practical remedy for
+the user is to **start a fresh session** (restart pi), not resume the old one — otherwise
+the new tools cannot be called regardless of what the telemetry says.
+
+**Verification.** `node test/platonic.mjs` — **99 passed, 0 failed** at this stage,
+including a stubbed stale session (`getActiveTools()` returns only `golden_recall`)
+whose telemetry names neither new tool. `node test/run.mjs` — **176 passed, 0 failed**.
+
+## 26. False CRITICAL at 25% usage — telemetry used the emergency estimate (2026-11-26)
+
+**Symptom.** The next export (430 turns) has all three tools available, and the model
+calls `golden_compact(mode=emergency)` four times in three minutes (#418, #420, #425,
+#427) because the telemetry note says CRITICAL. Each call returns "0 fact(s), 0
+payload(s)" and a fresh checkpoint seq. The user's own status bar shows usage under 30%.
+
+**Root cause.** `contextStatusText` declared CRITICAL when `wireTokens >= budgetTokens`,
+where `wireTokens = wireEst × 2.5` (the emergency safety factor) and `budgetTokens = 50%
+of window`. That pair is deliberately conservative for *provider-overflow triggering* —
+it is not a measurement of how full the context is. At ~25% measured usage it produced
+`2.5 × 25% = 62.5%` of the window, above the 50% emergency budget, so the note lied to
+the model and the model obeyed it.
+
+**Fix.**
+- Telemetry now bases its verdict on **real usage**: `getContextUsage().percent` (or
+  measured prompt tokens), falling back to the raw chars/4 estimate only when no
+  measurement exists. HIGH is 60% of window, CRITICAL is 80% (`criticalPct`). The
+  inflated estimate and the emergency budget are gone from the note's decision.
+- `golden_compact(mode=emergency)` refuses when measured usage is under 50% and returns
+  a no-op with the real percentage — a second guard against the loop even if telemetry
+  is ever wrong again.
+
+**Verification.** `node test/platonic.mjs` — **101 passed, 0 failed**, including a case
+with an inflated 60k estimate but 25% measured usage that reports OK, and a tool call at
+25% usage that no-ops with reason `not-full`. `node test/run.mjs` — **176 passed, 0 failed**.
+
+**Open:** `getContextUsage()` is provider-reported and can itself lag; the telemetry
+shows both measured percent and the raw wire estimate so the model can see a disagreement.

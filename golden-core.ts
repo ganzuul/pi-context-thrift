@@ -58,6 +58,10 @@ export interface GoldenConfig {
    *  context window, checkpoint right inside the `context` hook (mid-run) instead of
    *  waiting for idle — "our own compatible solution for when context is full". */
   contextFullPct: number;
+  /** Keep this much context capacity available for response generation. */
+  contextOutputReserveTokens: number;
+  /** Additional headroom for estimation error and provider-side prompt overhead. */
+  contextSafetyMarginTokens: number;
   /** Take over pi's compaction entry points (session_before_compact): `/compact` and any
    *  pi trigger produce OUR golden-based compaction instead of pi's rewrite+summarizer.
    *  Set false to A/B against pi's built-in behavior (the wedge repro needs this). */
@@ -102,6 +106,8 @@ export const DEFAULT_CONFIG: GoldenConfig = {
   enabled: true,
   autoCheckpoint: true,
   contextFullPct: 80,
+  contextOutputReserveTokens: 8192,
+  contextSafetyMarginTokens: 2048,
   takeoverCompaction: true,
   checkpointPolicy: "with-tools",
   summaryMaxTokens: 512,
@@ -130,6 +136,8 @@ export function parseConfig(raw: unknown): GoldenConfig {
     enabled: typeof o.enabled === "boolean" ? o.enabled : DEFAULT_CONFIG.enabled,
     autoCheckpoint: typeof o.autoCheckpoint === "boolean" ? o.autoCheckpoint : DEFAULT_CONFIG.autoCheckpoint,
     contextFullPct: Math.min(99, Math.max(10, Math.floor(num(o.contextFullPct, DEFAULT_CONFIG.contextFullPct)))),
+    contextOutputReserveTokens: Math.max(0, Math.floor(num(o.contextOutputReserveTokens, DEFAULT_CONFIG.contextOutputReserveTokens))),
+    contextSafetyMarginTokens: Math.max(0, Math.floor(num(o.contextSafetyMarginTokens, DEFAULT_CONFIG.contextSafetyMarginTokens))),
     takeoverCompaction: typeof o.takeoverCompaction === "boolean" ? o.takeoverCompaction : DEFAULT_CONFIG.takeoverCompaction,
     checkpointPolicy: o.checkpointPolicy === "always" || o.checkpointPolicy === "with-tools"
       ? o.checkpointPolicy : DEFAULT_CONFIG.checkpointPolicy,
@@ -148,6 +156,27 @@ export function parseConfig(raw: unknown): GoldenConfig {
     goldenStoreRel: typeof o.goldenStoreRel === "string" && o.goldenStoreRel ? o.goldenStoreRel : DEFAULT_CONFIG.goldenStoreRel,
     handleTemplate: typeof o.handleTemplate === "string" && o.handleTemplate ? o.handleTemplate : DEFAULT_CONFIG.handleTemplate,
   };
+}
+
+export function contextPressureThreshold(
+  contextWindow: number,
+  contextFullPct: number,
+  outputReserveTokens: number,
+  safetyMarginTokens: number,
+): number {
+  return Math.min(
+    (contextWindow * contextFullPct) / 100,
+    contextWindow - outputReserveTokens - safetyMarginTokens,
+  );
+}
+
+export function applyContextEstimateCorrection(
+  estimatedTokens: number,
+  measuredAnchorTokens: number,
+  factor: number,
+): number {
+  const anchor = Math.max(0, measuredAnchorTokens);
+  return anchor + Math.ceil(Math.max(0, estimatedTokens - anchor) * Math.max(1, factor));
 }
 
 // ---- store scoping (pure: the fs probe is injected by the adapter) ----
@@ -715,10 +744,30 @@ export function applyEjection(
 /** System prompt for the evidence-summary call. */
 export const EVIDENCE_SYSTEM_PROMPT =
   "You summarize completed agent turns for a long-running coding session. " +
+  "Write a compact, SELF-CONTAINED summary: the block is re-read cold by a future agent that " +
+  "has only the golden context. Never reference \"the user above\", \"the plan\", \"the evidence\", or " +
+  "other phrases that assume the reader can see this turn; state everything absolutely — name files, " +
+  "commands, paths and decisions. The preserved verbatim lines above already carry the user/reply " +
+  "replay and one-line tool calls — do not restate them; add only what is not recoverable from them: " +
+  "tool-output claims, settled inferences, and what was still open when the turn ended. Older entries " +
+  "may fall off the section render cap, so keep what you write current. " +
+  "Reply with one line per item, each starting with exactly one tag: " +
+  "[fact] = durable fact: a decision, a path, a verified result; " +
+  "[open] = still open or unverified: needs evidence later, or the turn ended unresolved; " +
+  "[conflict] = contradiction or failed attempt: evidence here contradicts or replaces something " +
+  "recorded elsewhere in the summary; " +
+  "[superseded] = no longer true: replaced by the newer approach from this turn. " +
+  "Line budget: the summary is a single line of at most ~400 characters; keep ~3 claims per line item. " +
+  "Priority when it does not fit: keep [fact] and [open] entries first; drop or merge [conflict] " +
+  "and [superseded] detail first. " +
+  "When a claim depends on a tool output, cite the tool by name and include the tool id when one is " +
+  "visible in the line above. " +
   "Weigh the tool-call OUTPUTS as empirical evidence against the assistant's thinking trace: " +
   "note what the evidence confirms, what it contradicts, and the durable facts learned. " +
+  "If the covered evidence was truncated (middle-elided) or a tool call failed with an error, " +
+  "mark the line [open] \"unverified\" or [conflict] \"error: ...\" — never leave a failure silent. " +
   "Do not narrate the process and do not re-derive anything the evidence settles. " +
-  "Reply with the summary only — no preamble, no headings.";
+  "Reply with the summary lines only — no preamble, no headings.";
 
 /** Hard cap on serialized evidence input (chars); middle-truncated beyond it. */
 export const EVIDENCE_INPUT_MAX_CHARS = 48_000;
@@ -760,6 +809,8 @@ export interface KvAnchor {
   ts: number;
   /** utf8 bytes of the rendered system prompt at anchor time */
   systemChars: number;
+  /** serialized tool-schema bytes present in the measured request */
+  toolSchemaBytes?: number;
 }
 
 /**
@@ -768,9 +819,15 @@ export interface KvAnchor {
  * was already measured. Falls back to the full history estimate before the first
  * measured response (cold start).
  */
-export function estimateContextSize(system: string, messages: AnyMessage[], anchor: KvAnchor | undefined): number {
-  if (!anchor) return Math.ceil(estimateContextChars(system, messages) / 4);
+export function estimateContextSize(
+  system: string,
+  messages: AnyMessage[],
+  anchor: KvAnchor | undefined,
+  toolSchemaBytes = 0,
+): number {
+  if (!anchor) return Math.ceil((estimateContextChars(system, messages) + toolSchemaBytes) / 4);
   let delta = Math.max(0, Buffer.byteLength(system ?? "", "utf8") - anchor.systemChars);
+  delta += Math.max(0, toolSchemaBytes - (anchor.toolSchemaBytes ?? 0));
   for (const m of messages) {
     const ts = typeof m.timestamp === "number" ? m.timestamp : 0;
     if (ts > anchor.ts) delta += estimateContextChars("", [m]) - 8;
@@ -936,7 +993,8 @@ export function buildCheckpointText(plan: CheckpointPlan, evidence: string): str
 export function buildEvidencePrompt(plan: CheckpointPlan, cfg: Pick<GoldenConfig, "summaryTargetTokens" | "summaryMaxTokens">): string {
   return (
     `Turn evidence (tool-call outputs vs. the thinking trace):\n\n${plan.evidenceInput}\n\n` +
-    `Summarize as specified. Aim for about ${cfg.summaryTargetTokens} tokens; hard cap ${cfg.summaryMaxTokens}.`
+    `Summarize as specified with the [fact]/[open]/[conflict]/[superseded] line format. ` +
+    `Aim for about ${cfg.summaryTargetTokens} tokens; hard cap ${cfg.summaryMaxTokens}.`
   );
 }
 

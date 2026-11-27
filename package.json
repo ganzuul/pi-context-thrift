@@ -1,11 +1,11 @@
 {
   "name": "pi-context-thrift",
-  "version": "0.2.0-alpha.2",
+  "version": "0.3.0-alpha.1",
   "description": "In-flight compaction for pi: evicts thinking and tool output while waiting for the user, replaced by short inferred evidence. Idle + context-full checkpoints, warm prefill, live context counter.",
   "license": "Apache-2.0",
   "type": "module",
   "pi": {
-    "extensions": ["golden-context.ts"]
+    "extensions": ["index.ts"]
   },
   "info": {
     "install": "pi install git:github.com/ganzuul/pi-context-thrift",

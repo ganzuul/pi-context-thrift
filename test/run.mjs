@@ -46,12 +46,22 @@ function check(name, cond) {
   const s2 = core.estimateContextSize(sys, grown, anchor);
   check("anchor adds only growth since the measurement", s2 > 5000 && s2 < 5000 + 1500);
   check("system-prompt growth counts toward the size", core.estimateContextSize(sys + "GROWTH".repeat(100), oldBig, anchor) > 5000);
+  check("cold estimate includes serialized tool schemas",
+    core.estimateContextSize("", [], undefined, 400) === 102);
+  check("measured anchor includes newly added tool schema bytes",
+    core.estimateContextSize(sys, oldBig, { ...anchor, toolSchemaBytes: 100 }, 500) === 5100);
 }
 
 // ---- parseConfig ----
 const d = core.parseConfig({});
 check("defaults conservative (no auto-eject)", d.autoEjectOldToolResults === false && d.tailKeepToolResults === 4);
 check("takeover defaults on (pi's compaction replaced)", d.takeoverCompaction === true && d.contextFullPct === 80);
+check("context budget reserves 8k output + 2k safety", d.contextOutputReserveTokens === 8192 && d.contextSafetyMarginTokens === 2048);
+check("context threshold respects output reserve and configured percentage",
+  core.contextPressureThreshold(64000, 90, 8192, 2048) === 53760
+  && core.contextPressureThreshold(64000, 80, 8192, 2048) === 51200);
+check("measured anchor is not multiplied by chars/token correction",
+  core.applyContextEstimateCorrection(64000, 60000, 1.4) === 65600);
 check("contextFullPct clamps to sane range", core.parseConfig({ contextFullPct: 5 }).contextFullPct === 10 && core.parseConfig({ contextFullPct: 500 }).contextFullPct === 99);
 check("parseConfig never throws on garbage", (() => { try { core.parseConfig("x"); core.parseConfig(null); core.parseConfig(3); return true; } catch { return false; } })());
 check("parseConfig override", core.parseConfig({ tailKeepToolResults: 2, autoEjectOldToolResults: true }).tailKeepToolResults === 2);
@@ -196,6 +206,14 @@ check("parseCommitArgs handles empty args", (() => { const r = core.parseCommitA
   check("build: user text, then calls, then [evidence]", text.indexOf("[user]") < text.indexOf("- bash:") && text.indexOf("- bash:") < text.indexOf("[evidence]"));
   check("build: evidence summary appended verbatim", text.endsWith("[evidence] make -j8 built cleanly (20 warnings elided)."));
   check("evidence prompt states target + cap", /about 128 tokens/.test(core.buildEvidencePrompt(plan, ck)) && /hard cap 512/.test(core.buildEvidencePrompt(plan, ck)));
+  check("evidence summary format contract (fact/open/conflict/superseded + self-contained + unverified)",
+    ["[fact]", "[open]", "[conflict]", "[superseded]"].every((t) => core.EVIDENCE_SYSTEM_PROMPT.includes(t)) &&
+    core.EVIDENCE_SYSTEM_PROMPT.includes("SELF-CONTAINED") && core.EVIDENCE_SYSTEM_PROMPT.includes("unverified") &&
+    core.EVIDENCE_SYSTEM_PROMPT.includes("re-read cold") && core.EVIDENCE_SYSTEM_PROMPT.includes("the user above") &&
+    core.EVIDENCE_SYSTEM_PROMPT.includes("preserved verbatim lines above") &&
+    core.EVIDENCE_SYSTEM_PROMPT.includes("cite the tool by name") &&
+    core.EVIDENCE_SYSTEM_PROMPT.includes("~400 characters") &&
+    core.EVIDENCE_SYSTEM_PROMPT.includes("keep [fact] and [open] entries first"));
 
   // second checkpoint folds the previous reply (the "checkpoint grows" semantics)
   const turn2 = [
@@ -570,6 +588,9 @@ check("adapter wired session_start/before_agent_start/context", !!handlers.sessi
   check("summary call was capped and used the evidence prompt",
     streamCalls.length === 2 && streamCalls[0].options.maxTokens === 512 && streamCalls[0].options.reasoning === "low" &&
     /Turn evidence/.test(streamCalls[0].context.messages[0].content[0].text));
+  check("evidence prompt carries the tagged format contract",
+    ["[fact]", "[open]", "[conflict]", "[superseded]"].every((t) =>
+      streamCalls[0].context.messages[0].content[0].text.includes(t)));
   check("prefill ran (max_tokens=1) with tools + spliced golden",
     streamCalls[1].options.maxTokens === 1 && streamCalls[1].context.messages[0].toolsAdded?.[0]?.name === "bash" &&
     streamCalls[1].context.messages[0].content.startsWith(`BASE-PROMPT\n<golden>\n${preRender}\n`) &&
@@ -780,6 +801,32 @@ check("adapter wired session_start/before_agent_start/context", !!handlers.sessi
   check("in-flight fires when the MEASURED prompt is actually near-full",
     storeLines() === nStoreBeforeHot + 1 && hot?.messages?.some((m) => m.role === "toolResult" && String(m.content?.[0]?.text).startsWith("[golden]")) === true);
 
+  // Calibrate the chars/4 estimate from a real response measurement, then apply that
+  // model-specific correction before the next request.
+  const calibrationCtx = {
+    ...takeCtx,
+    model: { id: "calibration", provider: "mock", contextWindow: 64000 },
+    modelRegistry: {
+      getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "k" }),
+      streamSimple: (model, context, options) => ({ result: async () => ({ content: [{ type: "text", text: "calibration evidence" }] }) }),
+    },
+  };
+  const calibrationMessages = [
+    { role: "user", content: [{ type: "text", text: "c".repeat(183600) }], timestamp: 970001 },
+  ];
+  const beforeCalibration = storeLines();
+  await handlers.context[0]({ type: "context", messages: calibrationMessages }, calibrationCtx);
+  check("near-full cold estimate stays below the reserve threshold before calibration",
+    storeLines() === beforeCalibration);
+  handlers.message_end[0]({
+    type: "message_end",
+    message: { role: "assistant", timestamp: 970002, usage: { input: 62700, cacheRead: 0, cacheWrite: 0 } },
+  }, calibrationCtx);
+  await handlers.context[0]({ type: "context", messages: calibrationMessages }, calibrationCtx);
+  await new Promise((r) => setTimeout(r, 80));
+  check("measured undercount calibrates the next preflight and triggers a checkpoint",
+    storeLines() === beforeCalibration + 1);
+
   // ---- /golden-undo: hard truncate with archive; the seq never rewinds ----
   {
     const { readFileSync, existsSync } = require("node:fs");
@@ -917,6 +964,25 @@ check("adapter wired session_start/before_agent_start/context", !!handlers.sessi
     check("--no-session keeps entries in memory without writing to disk",
       !existsSync(EPHEM_STORE) && String(evEphem.systemPromptOptions.sections.golden ?? "").includes("EPHEMERAL-MEM-ONLY"));
   }
+
+  const budgetWarnings = [];
+  const toolBudgetCtx = {
+    ...calibrationCtx,
+    model: { id: "tool-budget", provider: "mock", contextWindow: 64000 },
+    ui: { ...calibrationCtx.ui, notify: (message) => budgetWarnings.push(String(message)) },
+    sessionManager: fixtureSm(), // session-scoped store: commit must land in STORE
+  };
+  const toolBudgetMessages = [
+    { role: "system", toolsAdded: [{ name: "large_schema", description: "s".repeat(220000) }], content: [], timestamp: 980000 },
+    { role: "user", content: [{ type: "text", text: "finish the task " + "u".repeat(1200) }], timestamp: 980001 },
+  ];
+  const beforeToolBudget = storeLines();
+  await handlers.context[0]({ type: "context", messages: toolBudgetMessages }, toolBudgetCtx);
+  await new Promise((r) => setTimeout(r, 80));
+  check("preflight includes large tool schemas when deciding to compact",
+    storeLines() === beforeToolBudget + 1);
+  check("warns when a successful fold still cannot leave the output reserve",
+    budgetWarnings.some((message) => /still exceeds.*may truncate/.test(message)));
 
   // ---- retention gate END-TO-END through the real `context` hook + status surfacing ----
   {

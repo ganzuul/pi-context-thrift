@@ -3,6 +3,8 @@
 
   "autoCheckpoint": true,
   "contextFullPct": 80,
+  "contextOutputReserveTokens": 8192,
+  "contextSafetyMarginTokens": 2048,
   "takeoverCompaction": true,
   "checkpointPolicy": "with-tools",
   "summaryMaxTokens": 512,
@@ -18,5 +20,17 @@
   "maxGoldenSectionBytes": 16000,
   "scope": "session",
   "goldenStoreRel": "golden-context/golden.jsonl",
-  "handleTemplate": "[golden] {toolName} #{id} ejected ({bytes}B) — consumed into later work"
+  "handleTemplate": "[golden] {toolName} #{id} ejected ({bytes}B) — consumed into later work",
+
+  "platonic": {
+    "alignmentK": 3,
+    "minAlignment": 0.5,
+    "summaryMinLines": 1,
+    "maxFactLines": 60,
+    "maxFactLineChars": 300,
+    "emergencyBudgetPct": 50,
+    "emergencyTailResultChars": 2000,
+    "emergencyEstimateSafety": 2.5,
+    "compactCooldownMs": 15000
+  }
 }

@@ -1,0 +1,624 @@
+// Offline tests for the platonic-representation rewrite (v0.3).
+// Pure-core checks + an adapter smoke test via the stubbed pi surface.
+// Run: node test/platonic.mjs
+
+import { createRequire } from "node:module";
+import { fileURLToPath } from "node:url";
+import { dirname, join } from "node:path";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+
+const __dirname = dirname(fileURLToPath(import.meta.url));
+const require = createRequire(import.meta.url);
+const { resolvePiDir } = await import("./_pi-dir.mjs");
+const PI_DIR = resolvePiDir();
+const jitiRequire = require(join(PI_DIR, "node_modules/jiti"));
+const jiti = jitiRequire(join(__dirname, "run.mjs"), {
+  interopDefault: true,
+  cache: false,
+  alias: {
+    "@earendil-works/pi-coding-agent": join(__dirname, "_pi-stub.mjs"),
+    typebox: join(PI_DIR, "node_modules/typebox/build/index.mjs"),
+  },
+});
+
+const AGENT = mkdtempSync(join(tmpdir(), "pi-platonic-test-"));
+process.env.PI_GOLDEN_TEST_AGENTDIR = AGENT;
+
+const P = jiti(join(__dirname, "..", "platonic-core.ts"));
+
+let pass = 0, fail = 0;
+function check(name, cond) {
+  if (cond) { pass++; console.log("ok  -", name); }
+  else { fail++; console.log("FAIL -", name); }
+}
+
+const cfg = P.parsePlatonicConfig({ alignmentK: 2, minAlignment: 0.3 });
+
+// ---- kernel ----
+{
+  const a = { id: "a", kind: "decision", text: "make -j8 built cleanly with 20 warnings", refs: ["t1", "/src/a.ts"], ts: 1 };
+  const b = { id: "b", kind: "evidence", text: "make -j8 built cleanly with 20 warnings", refs: ["t1"], ts: 2 };
+  const c = { id: "c", kind: "open", text: "weather in Helsinki is unresolved", refs: [], ts: 3 };
+  check("kernel is symmetric", P.factKernel(a, b) === P.factKernel(b, a));
+  check("kernel in [0,1]", [a, b, c].every((x) => [a, b, c].every((y) => {
+    const k = P.factKernel(x, y); return k >= 0 && k <= 1;
+  })));
+  check("shared ref + tokens raise similarity", P.factKernel(a, b) > P.factKernel(a, c));
+  check("same id is maximal", P.factKernel(a, a) === 1);
+  check("fact id is stable and content-addressed",
+    P.makeFactId("decision", "x", ["r"]) === P.makeFactId("decision", "x", ["r"]) &&
+    P.makeFactId("decision", "x", ["r"]) !== P.makeFactId("open", "x", ["r"]));
+  check("stopwords and punctuation do not create spurious tokens",
+    P.tokenSet("the a and").size === 0 && P.tokenSet("/home/nos/x.ts").has("home/nos/x.ts"));
+}
+
+// ---- alignment (paper Eq. 11) ----
+{
+  const X = [
+    { id: "x1", kind: "evidence", text: "bash #t1 returned: build passed", refs: ["t1"], ts: 1 },
+    { id: "x2", kind: "evidence", text: "read #t2 returned: /src/a.ts has 4 lines", refs: ["t2"], ts: 2 },
+  ];
+  const Ygood = [
+    { id: "y1", kind: "evidence", text: "bash #t1: build passed with 20 warnings", refs: ["t1"], ts: 3 },
+    { id: "y2", kind: "evidence", text: "read #t2: /src/a.ts has 4 lines", refs: ["t2"], ts: 3 },
+  ];
+  const Ybad = [
+    { id: "y3", kind: "evidence", text: "weather in Helsinki is cold", refs: ["w1"], ts: 3 },
+  ];
+  const good = P.mutualKnNAlignment(X, Ygood, 1);
+  const bad = P.mutualKnNAlignment(X, Ybad, 1);
+  check("alignment: paired dense views score high", good.score >= 0.9 && good.paired === 2, `score=${good.score}`);
+  check("alignment: unpaired (empty/wrong) view scores zero", bad.score === 0 && bad.paired === 0);
+  check("alignment: empty source is defined as zero", P.mutualKnNAlignment([], Ygood, 1).score === 0);
+}
+
+// ---- extraction ----
+{
+  const msgs = [
+    { role: "user", content: [{ type: "text", text: "." }], timestamp: 1 },
+    { role: "user", content: [{ type: "text", text: "build /src/a.ts" }], timestamp: 2 },
+    { role: "assistant", content: [{ type: "toolCall", id: "t1", name: "bash", arguments: { command: "make -j8" } }], timestamp: 3 },
+    { role: "toolResult", toolCallId: "t1", toolName: "bash", content: [{ type: "text", text: "BUILD OK\n20 warnings" }], timestamp: 4 },
+    { role: "assistant", content: [{ type: "text", text: "The build passed." }], timestamp: 5 },
+  ];
+  const ex = P.extractTranscriptFacts(msgs, 0);
+  check("extract: verbatim tool output stored off-wire", ex.payloads.t1 === "BUILD OK\n20 warnings");
+  check("extract: tool ids collected once", ex.toolIds.join(",") === "t1");
+  check("extract: nudge '.' ignored as noise", ex.userTexts.join(",") === "build /src/a.ts");
+  check("extract: paths become refs", ex.facts.some((f) => f.refs.includes("/src/a.ts")));
+  check("extract: evidence fact cites the tool id", ex.facts.some((f) => f.kind === "evidence" && f.refs.includes("t1")));
+}
+
+// ---- summary validation + gate (the failure that broke the session) ----
+{
+  const msgs = [
+    { role: "assistant", content: [{ type: "toolCall", id: "t1", name: "bash", arguments: {} }], timestamp: 1 },
+    { role: "toolResult", toolCallId: "t1", toolName: "bash", content: [{ type: "text", text: "make -j8 passed with 20 warnings" }], timestamp: 2 },
+  ];
+  const transcript = P.extractTranscriptFacts(msgs, 0);
+  const empty = P.parseSummaryFacts("", 3);
+  const bad = P.parseSummaryFacts("[fact] as discussed above, it passed", 3);
+  const good = P.parseSummaryFacts("[fact] bash #t1: make -j8 passed with 20 warnings in /src/a.ts", 3);
+
+  check("validation rejects empty summary (the observed 7/7 failure)", !empty.ok && empty.facts.length === 0);
+  check("validation rejects non-self-contained replay", !bad.ok);
+  check("validation accepts dense tagged fact", good.ok && good.facts.length === 1 && good.facts[0].refs.includes("t1"));
+
+  const gEmpty = P.compactionGate({ transcript, summary: empty, cfg });
+  const gGood = P.compactionGate({ transcript, summary: good, cfg });
+  check("gate BLOCKS purge on empty evidence", !gEmpty.allow && gEmpty.reasons.some((r) => /summary invalid/.test(r)));
+  check("gate ALLOWS purge when evidence transported", gGood.allow, gGood.reasons.join("; "));
+  check("gate records alignment score", typeof gGood.alignment.score === "number" && gGood.alignment.score >= 0);
+
+  const lost = P.compactionGate({
+    transcript: { ...transcript, payloads: {} }, summary: good, cfg,
+  });
+  check("gate BLOCKS purge when verbatim payload missing (§6 lossy projection)", !lost.allow && lost.reasons.some((r) => /payload missing/.test(r)));
+}
+
+// ---- render: stable prefix + monotone digest ----
+{
+  const mk = (i) => ({ id: `F${i}`, kind: "decision", text: `fact number ${i}`, refs: [`r${i}`], ts: i });
+  const few = [mk(1), mk(2)];
+  const grown = [mk(1), mk(2), mk(3)];
+  const r1 = P.renderPlatonic(few, cfg);
+  const r2 = P.renderPlatonic(grown, cfg);
+  check("render is a strict growing prefix", r2.startsWith(r1) && r2.length > r1.length);
+  check("render preamble explains recall handles", r1.includes("golden_recall"));
+  const rawFact = { id: "Fraw", kind: "evidence", text: "bash #abc12345 returned: a raw 280-char output excerpt", refs: ["abc12345"], source: { toolId: "abc12345", emergency: true }, ts: 1 };
+  const renderedRaw = P.renderPlatonic([...few, rawFact], cfg);
+  check("render collapses emergency raw facts into one pointer, not fake decisions",
+    renderedRaw.includes("raw tool output(s) captured off-wire") && !renderedRaw.includes("a raw 280-char output excerpt"));
+  const tight = P.parsePlatonicConfig({ maxFactLines: 4 });
+  const many = Array.from({ length: 6 }, (_, i) => mk(i + 1));
+  const rendered = P.renderPlatonic(many, tight);
+  check("render folds oldest into a digest at the tail (no oscillation)",
+    rendered.includes("Settled earlier work") && !rendered.split("\n").some((l) => l.startsWith("- F1 [decision] fact number 1")));
+}
+
+// ---- coverage + ejection: handles carry resolvable refs ----
+{
+  const facts = [
+    { id: "Fabc", kind: "evidence", text: "bash #t1 returned: build passed", refs: ["t1"], ts: 2 },
+  ];
+  const payloads = { t1: "BUILD OK" };
+  const mkMsg = (ts) => [
+    { role: "toolResult", toolCallId: "t1", toolName: "bash", content: [{ type: "text", text: "BUILD OK" }], timestamp: ts },
+    { role: "assistant", content: [{ type: "thinking", thinking: "SECRET" }, { type: "text", text: "done" }], timestamp: ts },
+  ];
+  const allowed = P.coverageFromPlatonic([
+    { seq: 0, ts: 2, kind: "checkpoint", text: "", spend: [], coveredTs: 2, keepTs: 2,
+      facts, payloads, gate: { allow: true, score: 1, k: 2, reasons: [] } },
+  ]);
+  const blocked = P.coverageFromPlatonic([
+    { seq: 0, ts: 2, kind: "checkpoint", text: "", spend: [], coveredTs: 2, keepTs: 2,
+      facts, payloads, gate: { allow: false, score: 0, k: 2, reasons: [] } },
+  ]);
+  const rAllow = P.applyPlatonicEjection(mkMsg(1), { tailKeepToolResults: 0 }, new Set(), allowed, facts);
+  const rBlock = P.applyPlatonicEjection(mkMsg(1), { tailKeepToolResults: 0 }, new Set(), blocked, facts);
+  check("ejection: allowed band collapses output", rAllow.ejected === 1 && rAllow.messages[0].content[0].text.startsWith("[golden]"));
+  check("ejection: handle carries fact id + recall key", /Fabc/.test(rAllow.messages[0].content[0].text) && /recall\('t1'\)/.test(rAllow.messages[0].content[0].text));
+  check("ejection: handle ref is resolvable via payload index", P.recallPayload([{ seq: 0, ts: 0, kind: "checkpoint", text: "", spend: [], payloads }], "t1") === "BUILD OK");
+  check("ejection: allowed band strips reasoning", rAllow.reasoningStripped === 1);
+  check("ejection: BLOCKED band leaves everything verbatim (no discontinuity)", rBlock.ejected === 0 && rBlock.reasoningStripped === 0 && rBlock.messages[0].content[0].text === "BUILD OK");
+  check("ejection keeps tool-call pairing (message count stable)", rAllow.messages.length === 2 && rBlock.messages.length === 2);
+}
+
+// ---- convergence: idempotence of the fact set ----
+{
+  const facts = [
+    { id: "F1", kind: "decision", text: "a", refs: [], ts: 1 },
+    { id: "F2", kind: "evidence", text: "b", refs: [], ts: 2 },
+  ];
+  check("factsFingerprint is order-independent and idempotent",
+    P.factsFingerprint(facts) === P.factsFingerprint([...facts].reverse()) &&
+    P.factsFingerprint(facts) === P.factsFingerprint([...facts, ...facts]));
+}
+
+// ---- context telemetry (so the model can trigger compaction itself) ----
+{
+  const base = { window: 64000, wireTokens: 20000, budgetTokens: 32000, payloads: 12, lastSeq: 7, lastKind: "checkpoint", emergencyActive: false };
+  const ok = P.contextStatusText(base);
+  const high = P.contextStatusText({ ...base, budgetTokens: 50000, wireTokens: 40000 });
+  const critical = P.contextStatusText({ ...base, wireTokens: 60000, emergencyActive: true });
+  check("telemetry reports window, usage, last checkpoint and off-wire count",
+    ok.includes("window=64000") && ok.includes("off-wire=12") && ok.includes("[7] checkpoint"));
+  check("telemetry names the REAL golden_compact tool at high pressure",
+    /HIGH: call golden_compact\(mode=knowledge\)/.test(high));
+  check("telemetry names the REAL emergency mode at critical pressure",
+    /CRITICAL: call golden_compact\(mode=emergency\)/.test(critical) && critical.includes("emergency-fold=active"));
+  check("telemetry does not push compaction when healthy", !/golden_compact/.test(ok));
+  const stale = P.contextStatusText({ ...base, wireTokens: 60000, compactTool: false, rememberTool: false });
+  check("telemetry never names a tool absent from a stale session's tool list",
+    !/golden_compact/.test(stale) && !/golden_remember/.test(stale) && /compaction is automatic/.test(stale));
+  const measuredLow = P.contextStatusText({ ...base, wireTokens: 60000, measuredPercent: 25 });
+  check("telemetry trusts measured usage over the inflated emergency estimate",
+    /OK: continue/.test(measuredLow) && !/CRITICAL/.test(measuredLow));
+  check("telemetry advises pinning verified facts when healthy", /golden_remember/.test(ok));
+  check("telemetry is marked as a harness note, not a user instruction", /harness-note='not from the user/.test(ok));
+}
+
+// ---- emergency / overflow fold (a different operator from the knowledge gate) ----
+{
+  const msgs = [
+    { role: "user", content: [{ type: "text", text: "old question" }], timestamp: 1 },
+    { role: "assistant", content: [{ type: "thinking", thinking: "SECRET1" }, { type: "toolCall", id: "t1", name: "bash", arguments: {} }], timestamp: 2 },
+    { role: "toolResult", toolCallId: "t1", toolName: "bash", content: [{ type: "text", text: "OUTPUT-1" }], timestamp: 3 },
+    { role: "assistant", content: [{ type: "thinking", thinking: "SECRET2" }, { type: "toolCall", id: "t2", name: "read", arguments: {} }], timestamp: 4 },
+    { role: "toolResult", toolCallId: "t2", toolName: "read", content: [{ type: "text", text: "OUTPUT-2" }], timestamp: 5 },
+    { role: "assistant", content: [{ type: "thinking", thinking: "SECRET3" }, { type: "text", text: "final answer" }], timestamp: 6 },
+  ];
+  const facts = P.buildEmergencyFacts(msgs, 0);
+  check("emergency facts need no model call and cite tool ids",
+    facts.some((f) => f.kind === "evidence" && f.refs.includes("t1")) &&
+    facts.some((f) => f.kind === "decision" && f.text.includes("final answer")));
+
+  const l0 = P.emergencyFold(msgs, facts, 0);
+  check("emergency level 0 captures EVERY tool output off-wire",
+    l0.payloads.t1 === "OUTPUT-1" && l0.payloads.t2 === "OUTPUT-2");
+  check("emergency strips ALL reasoning, including the live reply",
+    l0.messages.every((m) => !(m.content ?? []).some?.((b) => b?.type === "thinking")));
+  check("emergency level 0 collapses all but the last 2 tool results",
+    l0.ejected === 0 && l0.messages[2].content[0].text === "OUTPUT-1");
+  check("emergency keeps message count and pairing", l0.messages.length === msgs.length);
+
+  const l2 = P.emergencyFold(msgs, facts, 2);
+  check("emergency level 2 keeps the freshest two tool results visible (agent can work)",
+    l2.ejected === 0 && l2.messages[2].content[0].text === "OUTPUT-1" && l2.messages[4].content[0].text === "OUTPUT-2");
+
+  // Older results (beyond the always-protected pair) still collapse with resolvable handles.
+  const many = [
+    ...msgs.slice(0, 2),
+    { role: "toolResult", toolCallId: "old1", toolName: "bash", content: [{ type: "text", text: "OLD-1" }], timestamp: 3 },
+    { role: "toolResult", toolCallId: "old2", toolName: "read", content: [{ type: "text", text: "OLD-2" }], timestamp: 4 },
+    { role: "toolResult", toolCallId: "t1", toolName: "bash", content: [{ type: "text", text: "OUTPUT-1" }], timestamp: 5 },
+    { role: "toolResult", toolCallId: "t2", toolName: "read", content: [{ type: "text", text: "OUTPUT-2" }], timestamp: 6 },
+  ];
+  const ml2 = P.emergencyFold(many, P.buildEmergencyFacts(many, 0), 2, 2000, 7);
+  check("emergency level 2 collapses older results but keeps the freshest two", ml2.ejected === 2);
+  check("emergency handles carry recall keys, real checkpoint seq and fact refs",
+    ml2.messages[2].content[0].text.includes("recall('old1')") &&
+    ml2.messages[2].content[0].text.includes("ckpt 7") &&
+    /F[0-9a-z]+/.test(ml2.messages[2].content[0].text));
+  check("emergency escalation removes strictly more bytes", l2.bytesRemoved >= l0.bytesRemoved);
+  check("emergency level 2 keeps only the tail dialogue verbatim",
+    l2.messages[0].content[0].text.startsWith("[golden] user text folded"));
+
+  // The failure mode from the 75k-token request: a single protected result was 51k chars.
+  const huge = [
+    { role: "user", content: [{ type: "text", text: "go" }], timestamp: 1 },
+    { role: "toolResult", toolCallId: "huge1", toolName: "bash", content: [{ type: "text", text: "X".repeat(51000) }], timestamp: 2 },
+    { role: "assistant", content: [{ type: "text", text: "done" }], timestamp: 3 },
+  ];
+  const hf = P.emergencyFold(huge, P.buildEmergencyFacts(huge, 0), 0, 2000);
+  check("emergency clips an oversized protected tail result", hf.trimmed === 1 && hf.messages[1].content[0].text.length < 2200);
+  check("emergency clip keeps a recall pointer", /golden_recall\('huge1'\)|recall\('huge1'\)/.test(hf.messages[1].content[0].text));
+  check("emergency clip still stores the FULL output off-wire", hf.payloads.huge1.length === 51000);
+  check("emergency config defaults cap the window at 50% and tails at 2000 chars",
+    P.parsePlatonicConfig({}).emergencyBudgetPct === 50 && P.parsePlatonicConfig({}).emergencyTailResultChars === 2000);
+}
+
+// ---- dispatcher smoke (A/B mode, stubbed pi) ----
+{
+  const index = jiti(join(__dirname, "..", "index.ts"));
+  function harness() {
+    const handlers = {}, tools = {}, commands = {};
+    const pi = {
+      on: (n, h) => { handlers[n] = h; },
+      registerTool: (t) => { tools[t.name] = t; },
+      registerCommand: (n, c) => { commands[n] = c; },
+    };
+    index.default(pi);
+    return { handlers, tools, commands };
+  }
+  process.env.PI_GOLDEN_MODE = "platonic";
+  const platonic = harness();
+  check("index.ts default mode registers golden_recall", !!platonic.tools.golden_recall);
+  check("index.ts platonic mode registers golden-alignment", !!platonic.commands["golden-alignment"]);
+  check("index.ts wires the shared hooks", ["session_start", "before_agent_start", "context", "agent_settled", "session_before_compact"].every((h) => !!platonic.handlers[h]));
+  process.env.PI_GOLDEN_MODE = "legacy";
+  const legacy = harness();
+  check("index.ts legacy mode keeps commit_decision", !!legacy.tools.commit_decision && !legacy.tools.golden_recall);
+  delete process.env.PI_GOLDEN_MODE;
+}
+
+// ---- adapter end-to-end: the gate blocks the exact failure seen in the 7/7 store ----
+(async () => {
+  const fs = await import("node:fs");
+  const path = await import("node:path");
+  const platonic = jiti(join(__dirname, "..", "platonic-context.ts"));
+
+  function stores() {
+    const out = [];
+    function walk(d) {
+      if (!fs.existsSync(d)) return;
+      for (const e of fs.readdirSync(d, { withFileTypes: true })) {
+        const p = path.join(d, e.name);
+        if (e.isDirectory()) walk(p);
+        else if (e.name === "golden.jsonl") out.push(p);
+      }
+    }
+    walk(AGENT);
+    return out;
+  }
+
+  async function runTurn(replyText, cwd) {
+    const handlers = {};
+    const notices = [];
+    const fakePi = {
+      on(n, h) { (handlers[n] ||= []).push(h); },
+      registerTool() {}, registerCommand() {},
+    };
+    platonic.default(fakePi);
+    const before = stores().length;
+    const ctx = {
+      cwd,
+      ui: { setStatus() {}, setWidget() {}, notify(m) { notices.push(String(m)); } },
+      model: { id: "tiny", provider: "mock" },
+      thinkingLevel: "off",
+      isIdle: () => true,
+      modelRegistry: {
+        getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "k" }),
+        streamSimple: () => ({ result: async () => ({ content: [{ type: "text", text: replyText }] }) }),
+      },
+      sessionManager: { getBranch: () => [
+        { type: "message", message: { role: "user", content: [{ type: "text", text: "build the project" }], timestamp: 100 } },
+        { type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "tCK1", name: "bash", arguments: { command: "make -j8" } }], timestamp: 101 } },
+        { type: "message", message: { role: "toolResult", toolCallId: "tCK1", toolName: "bash", content: [{ type: "text", text: "BUILD OK 20 warnings" }], timestamp: 102 } },
+        { type: "message", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Build succeeded." }], timestamp: 103 } },
+      ] },
+    };
+    await handlers.session_start[0]({}, ctx);
+    handlers.agent_settled[0]({}, ctx);
+    for (let i = 0; i < 50 && stores().length === before; i++) await new Promise((r) => setTimeout(r, 20));
+    await new Promise((r) => setTimeout(r, 80));
+    const scope = `--${cwd.replace(/^\//, "").replace(/\//g, "-")}--`;
+    const files = stores().filter((f) => f.includes(scope));
+    const lines = files.flatMap((f) => fs.readFileSync(f, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)));
+    return { notices, lines };
+  }
+
+  const emptyRun = await runTurn("", "/tmp/platonic-empty-turn");
+  check("adapter: empty evidence commits NOTHING (no store written)", emptyRun.lines.length === 0);
+  check("adapter: blocked turn notifies with the reason", emptyRun.notices.some((n) => /SKIPPED.*summary invalid/.test(n)));
+
+  // ---- hook smoke: execute every registered hook, catching undefined identifiers ----
+  {
+    const handlers = {}, tools = {}, commands = {};
+    const fakePi = {
+      on(n, h) { (handlers[n] ||= []).push(h); },
+      registerTool(t) { tools[t.name] = t; },
+      registerCommand(n, c) { commands[n] = c; },
+    };
+    platonic.default(fakePi);
+    const ctx = {
+      cwd: "/tmp/platonic-hook-smoke",
+      ui: { setStatus() {}, setWidget() {}, notify() {} },
+      model: { id: "tiny", provider: "mock", contextWindow: 24000 },
+      thinkingLevel: "off",
+      isIdle: () => true,
+      modelRegistry: {
+        getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "k" }),
+        streamSimple: () => ({ result: async () => ({ content: [] }) }),
+      },
+      sessionManager: { getBranch: () => [{ type: "message", message: { role: "user", content: [{ type: "text", text: "hi" }], timestamp: 1 } }] },
+      getContextUsage: () => ({ tokens: 1, contextWindow: 24000, percent: 0 }),
+    };
+    const calls = [
+      ["session_start", [{}]],
+      ["before_agent_start", [{ systemPrompt: "BASE", systemPromptOptions: { sections: {} } }]],
+      ["context", [{ messages: [{ role: "user", content: [{ type: "text", text: "hi" }], timestamp: 1 }] }]],
+      ["session_before_compact", [{ reason: "manual", branchEntries: [], preparation: { tokensBefore: 1 } }]],
+      ["message_end", [{ message: { role: "assistant", usage: { input: 1 } } }]],
+      ["before_provider_request", [{ payload: { messages: [{ role: "system", content: "BASE" }], tools: [{ name: "bash" }] } }]],
+      ["agent_settled", [{}]],
+    ];
+    let contextResult;
+    for (const [name, args] of calls) {
+      let err = null;
+      try {
+        const r = await handlers[name]?.[0]?.(...args, ctx);
+        if (name === "context") contextResult = r;
+      } catch (e) { err = e; }
+      check(`hook ${name} runs without throwing${err ? ` (${err.message})` : ""}`, err === null);
+    }
+    const lastMsg = contextResult?.messages?.at(-1);
+    check("context hook appends a tail telemetry note (not a system-prefix change)",
+      lastMsg?.role === "user" && /<context-status/.test(lastMsg?.content?.[0]?.text ?? ""));
+    check("telemetry note only names registered tools",
+      /golden_remember/.test(lastMsg?.content?.[0]?.text ?? "") &&
+      (!/golden_compact/.test(lastMsg?.content?.[0]?.text ?? "") || !!tools.golden_compact));
+
+    const remembered = await tools.golden_remember.execute("x", { text: "ExtensionAPI.on(event, handler) confirmed at types.d.ts:1228" }, undefined, undefined, ctx);
+    check("golden_remember pins a verified durable fact",
+      /golden_remember: pinned/.test(remembered.content[0].text) && !!remembered.details?.id);
+    for (const [name, cmd] of Object.entries(commands)) {
+      let err = null;
+      try { await cmd.handler("", ctx); } catch (e) { err = e; }
+      check(`command ${name} runs without throwing${err ? ` (${err.message})` : ""}`, err === null);
+    }
+    for (const [name, tool] of Object.entries(tools)) {
+      let err = null;
+      try { await tool.execute("smoke", { id: "nope" }, undefined, undefined, ctx); } catch (e) { err = e; }
+      check(`tool ${name} runs without throwing${err ? ` (${err.message})` : ""}`, err === null);
+    }
+  }
+
+  // ---- a stale session (tool list frozen before the new tools) gets safe telemetry ----
+  {
+    const handlers = {};
+    const fakePi = {
+      on(n, h) { (handlers[n] ||= []).push(h); },
+      registerTool() {}, registerCommand() {},
+      getActiveTools: () => ["golden_recall"], // session predates golden_remember/compact
+    };
+    platonic.default(fakePi);
+    const ctx = {
+      cwd: "/tmp/platonic-stale-tools",
+      ui: { setStatus() {}, setWidget() {}, notify() {} },
+      model: { id: "tiny", provider: "mock", contextWindow: 64000 },
+      thinkingLevel: "off", isIdle: () => true,
+      modelRegistry: { getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "k" }), streamSimple: () => ({ result: async () => ({ content: [] }) }) },
+      sessionManager: { getBranch: () => [] },
+    };
+    await handlers.session_start[0]({}, ctx);
+    const r = await handlers.context[0]({ messages: [{ role: "user", content: [{ type: "text", text: "hi" }], timestamp: 1 }] }, ctx);
+    const note = r?.messages?.at(-1)?.content?.[0]?.text ?? "";
+    check("stale-session telemetry names only tools the model can actually see",
+      /<context-status/.test(note) && !/golden_compact/.test(note) && !/golden_remember/.test(note));
+  }
+
+  // ---- model-triggered golden_compact: real tool, idempotent, cooldown-bound ----
+  {
+    const handlers = {}, tools = {};
+    const fakePi = {
+      on(n, h) { (handlers[n] ||= []).push(h); },
+      registerTool(t) { tools[t.name] = t; }, registerCommand() {},
+    };
+    platonic.default(fakePi);
+    const ctx = {
+      cwd: "/tmp/platonic-compact-turn",
+      ui: { setStatus() {}, setWidget() {}, notify() {} },
+      model: { id: "tiny", provider: "mock", contextWindow: 64000 },
+      thinkingLevel: "off", isIdle: () => true,
+      modelRegistry: {
+        getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "k" }),
+        streamSimple: () => ({ result: async () => ({ content: [{ type: "text", text: "[fact] bash #c1: make passed cleanly" }] }) }),
+      },
+      sessionManager: { getBranch: () => [
+        { type: "message", message: { role: "user", content: [{ type: "text", text: "build it" }], timestamp: 100 } },
+        { type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "c1", name: "bash", arguments: {} }], timestamp: 101 } },
+        { type: "message", message: { role: "toolResult", toolCallId: "c1", toolName: "bash", content: [{ type: "text", text: "BUILD OK" }], timestamp: 102 } },
+        { type: "message", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Built." }], timestamp: 103 } },
+      ] },
+    };
+    await handlers.session_start[0]({}, ctx);
+    check("golden_compact tool is registered alongside recall/remember",
+      !!tools.golden_compact && !!tools.golden_recall && !!tools.golden_remember);
+    const first = await tools.golden_compact.execute("x", { mode: "knowledge" }, undefined, undefined, ctx);
+    check("golden_compact knowledge mode commits a real checkpoint",
+      /golden_compact \[\d+\] knowledge/.test(first.content[0].text) && first.details?.ok === true);
+    const second = await tools.golden_compact.execute("x", { mode: "knowledge" }, undefined, undefined, ctx);
+    check("golden_compact is cooldown-bound (no checkpoint per retry)",
+      second.details?.noop === true && second.details?.reason === "cooldown");
+  }
+
+  // ---- emergency mode through the tool, with an empty evidence call ----
+  {
+    const handlers = {}, tools = {};
+    const fakePi = {
+      on(n, h) { (handlers[n] ||= []).push(h); },
+      registerTool(t) { tools[t.name] = t; }, registerCommand() {},
+    };
+    platonic.default(fakePi);
+    const ctx = {
+      cwd: "/tmp/platonic-compact-emergency",
+      ui: { setStatus() {}, setWidget() {}, notify() {} },
+      model: { id: "tiny", provider: "mock", contextWindow: 64000 },
+      thinkingLevel: "off", isIdle: () => true,
+      modelRegistry: {
+        getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "k" }),
+        streamSimple: () => ({ result: async () => ({ content: [] }) }), // empty evidence
+      },
+      sessionManager: { getBranch: () => [
+        { type: "message", message: { role: "user", content: [{ type: "text", text: "go" }], timestamp: 200 } },
+        { type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "e1", name: "bash", arguments: {} }], timestamp: 201 } },
+        { type: "message", message: { role: "toolResult", toolCallId: "e1", toolName: "bash", content: [{ type: "text", text: "EMERG OK" }], timestamp: 202 } },
+        { type: "message", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "done" }], timestamp: 203 } },
+      ] },
+    };
+    await handlers.session_start[0]({}, ctx);
+    const res = await tools.golden_compact.execute("x", { mode: "emergency" }, undefined, undefined, ctx);
+    check("golden_compact(mode=emergency) succeeds without any evidence text",
+      /golden_compact \[\d+\] emergency/.test(res.content[0].text) && res.details?.ok === true);
+    const files = stores().filter((f) => f.includes("--tmp-platonic-compact-emergency--"));
+    const ck = files.flatMap((f) => fs.readFileSync(f, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)))
+      .find((l) => l.kind === "checkpoint");
+    check("emergency tool path stores a gated-as-emergency checkpoint with verbatim payload",
+      ck?.gate?.allow === false && ck?.payloads?.e1 === "EMERG OK");
+  }
+
+  // ---- emergency tool refuses when real usage is low (stops the CRITICAL loop) ----
+  {
+    const handlers = {}, tools = {};
+    const fakePi = {
+      on(n, h) { (handlers[n] ||= []).push(h); },
+      registerTool(t) { tools[t.name] = t; }, registerCommand() {},
+    };
+    platonic.default(fakePi);
+    const ctx = {
+      cwd: "/tmp/platonic-compact-low",
+      ui: { setStatus() {}, setWidget() {}, notify() {} },
+      model: { id: "tiny", provider: "mock", contextWindow: 64000 },
+      thinkingLevel: "off", isIdle: () => true,
+      getContextUsage: () => ({ tokens: 16000, contextWindow: 64000, percent: 25 }),
+      modelRegistry: { getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "k" }), streamSimple: () => ({ result: async () => ({ content: [] }) }) },
+      sessionManager: { getBranch: () => [] },
+    };
+    await handlers.session_start[0]({}, ctx);
+    const r = await tools.golden_compact.execute("x", { mode: "emergency" }, undefined, undefined, ctx);
+    check("golden_compact emergency refuses at 25% measured usage instead of looping",
+      r.details?.noop === true && r.details?.reason === "not-full" && /25%/.test(r.content[0].text));
+  }
+
+  // ---- context-full: emergency compaction must run even when the evidence gate fails ----
+  {
+    const handlers = {}, notices = [];
+    const fakePi = {
+      on(n, h) { (handlers[n] ||= []).push(h); },
+      registerTool() {}, registerCommand() {},
+    };
+    platonic.default(fakePi);
+    const ctx = {
+      cwd: "/tmp/platonic-emergency-turn",
+      ui: { setStatus() {}, setWidget() {}, notify(m) { notices.push(String(m)); } },
+      model: { id: "tiny", provider: "mock", contextWindow: 400 }, // tiny window -> pressure threshold fires
+      thinkingLevel: "off",
+      isIdle: () => true,
+      modelRegistry: {
+        getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "k" }),
+        streamSimple: () => ({ result: async () => ({ content: [{ type: "text", text: "" }] }) }), // empty evidence
+      },
+      sessionManager: { getBranch: () => [] },
+    };
+    await handlers.session_start[0]({}, ctx);
+    const messages = [
+      { role: "user", content: [{ type: "text", text: "old question" }], timestamp: 1 },
+      { role: "assistant", content: [{ type: "thinking", thinking: "SECRET" }, { type: "toolCall", id: "e1", name: "bash", arguments: {} }], timestamp: 2 },
+      { role: "toolResult", toolCallId: "e1", toolName: "bash", content: [{ type: "text", text: "EMERGENCY OUTPUT" }], timestamp: 3 },
+      { role: "assistant", content: [{ type: "thinking", thinking: "SECRET2" }, { type: "text", text: "final" }], timestamp: 4 },
+    ];
+    const result = await handlers.context[0]({ messages }, ctx);
+    check("context-full: hook returns aggressively folded messages plus a telemetry note",
+      !!result?.messages && result.messages.length === messages.length + 1);
+    check("context-full: empty evidence does NOT prevent compaction (and the fresh result stays visible)",
+      result.messages[2].content[0].text === "EMERGENCY OUTPUT");
+    check("context-full: every reasoning block stripped", result.messages.every((m) => !(m.content ?? []).some?.((b) => b?.type === "thinking")));
+    const files = stores().filter((f) => f.includes("--tmp-platonic-emergency-turn--"));
+    const lines = files.flatMap((f) => fs.readFileSync(f, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)));
+    const ck = lines.find((l) => l.kind === "checkpoint");
+    check("context-full: an emergency checkpoint is committed", !!ck && ck.gate?.allow === false && /emergency/.test(ck.gate?.reasons?.[0] ?? ""));
+    check("context-full: emergency checkpoint captures the verbatim output", ck?.payloads?.e1 === "EMERGENCY OUTPUT");
+    check("context-full: emergency checkpoint stores deterministic facts", Array.isArray(ck?.facts) && ck.facts.length > 0);
+  }
+
+  // ---- the exact 75k-token failure: 51k-char result on a 64k window ----
+  {
+    const handlers = {}, tools = {};
+    const fakePi = {
+      on(n, h) { (handlers[n] ||= []).push(h); },
+      registerTool(t) { tools[t.name] = t; }, registerCommand() {},
+    };
+    platonic.default(fakePi);
+    const ctx = {
+      cwd: "/tmp/platonic-overflow-turn",
+      ui: { setStatus() {}, setWidget() {}, notify() {} },
+      model: { id: "tiny", provider: "mock", contextWindow: 64000 },
+      thinkingLevel: "off", isIdle: () => true,
+      modelRegistry: {
+        getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "k" }),
+        streamSimple: () => ({ result: async () => ({ content: [] }) }),
+      },
+      sessionManager: { getBranch: () => [] },
+    };
+    await handlers.session_start[0]({}, ctx);
+    // Realistic wire context: docs + injected golden section + tool schemas.
+    handlers.before_agent_start[0]({ systemPrompt: "D".repeat(15000), systemPromptOptions: { sections: {} } }, ctx);
+    handlers.before_provider_request[0]({ payload: { messages: [{ role: "system", content: "D".repeat(15000) }], tools: [{ name: "bash" }] } });
+    const big = "Z".repeat(51000);
+    const messages = [
+      { role: "user", content: [{ type: "text", text: "inspect the types" }], timestamp: 1 },
+      { role: "assistant", content: [{ type: "toolCall", id: "big1", name: "bash", arguments: {} }], timestamp: 2 },
+      { role: "toolResult", toolCallId: "big1", toolName: "bash", content: [{ type: "text", text: big }], timestamp: 3 },
+      { role: "assistant", content: [{ type: "text", text: "done" }], timestamp: 4 },
+    ];
+    const result = await handlers.context[0]({ messages }, ctx);
+    const folded = result.messages[2].content[0].text;
+    check("overflow: 51k-char result is clipped to ~2k chars", folded.length < 2200 && folded.length > 100);
+    check("overflow: clip carries a recall pointer", /recall\('big1'\)/.test(folded));
+    const files = stores().filter((f) => f.includes("--tmp-platonic-overflow-turn--"));
+    const lines = files.flatMap((f) => fs.readFileSync(f, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)));
+    const ck = lines.find((l) => l.kind === "checkpoint");
+    check("overflow: full 51k output stored off-wire", ck?.payloads?.big1 === big);
+    check("overflow: wire estimate is under half the 64k window",
+      (result.messages.reduce((s, m) => s + (m.content ?? []).reduce((t, b) => t + (typeof b.text === "string" ? b.text.length : 0), 0), 0)) / 4 < 32000);
+    const recall = await tools.golden_recall.execute("x", { id: "big1" }, undefined, undefined, ctx);
+    const recallText = recall.content[0].text;
+    check("golden_recall returns a clear header and the FULL verbatim body",
+      /golden_recall\('big1'\)/.test(recallText) && recallText.includes("51000 chars") && recallText.includes(big));
+  }
+
+  const goodRun = await runTurn("[fact] bash #tCK1: make -j8 passed with 20 warnings in /src", "/tmp/platonic-good-turn");
+  const ck = goodRun.lines.find((l) => l.kind === "checkpoint");
+  check("adapter: dense evidence commits a checkpoint", !!ck);
+  check("adapter: checkpoint stores transportable facts", Array.isArray(ck?.facts) && ck.facts.length >= 1);
+  check("adapter: checkpoint stores verbatim tool payload for recall", ck?.payloads?.tCK1 === "BUILD OK 20 warnings");
+  check("adapter: checkpoint records the alignment gate result", ck?.gate?.allow === true && typeof ck?.gate?.score === "number");
+
+  console.log(`\nplatonic: ${pass} passed, ${fail} failed`);
+  if (fail > 0) process.exitCode = 1;
+})().catch((err) => {
+  console.error(err);
+  process.exitCode = 1;
+});

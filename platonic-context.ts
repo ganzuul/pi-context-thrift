@@ -1,0 +1,806 @@
+/**
+ * platonic-context.ts — pi adapter for the platonic-representation compaction mode.
+ *
+ * A/B with the legacy adapter: PI_GOLDEN_MODE=legacy selects golden-context.ts; the
+ * default selects this file. All wire-level machinery (KV anchoring, takeover, warm
+ * prefill, scoping) is reused from golden-core.ts; only the SEMANTICS change:
+ *
+ *   - the golden section is a dense, append-only TASK MODEL (facts), not transcript replay
+ *   - tool outputs are stored verbatim off-wire and handles carry recall references
+ *   - compaction is a GATE: a failed alignment/information-transport check purges nothing
+ *
+ * Formal grounding: Huh et al. 2024, arXiv:2405.07987v5 (Platonic Representation Hypothesis).
+ */
+
+import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFile } from "node:fs/promises";
+import { basename, dirname, isAbsolute, join } from "node:path";
+import { Type } from "typebox";
+import { buildSessionContext, getAgentDir, withFileMutationQueue } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionCommandContext, SessionEntry } from "@earendil-works/pi-coding-agent";
+
+import {
+  applyContextEstimateCorrection,
+  collectCheckpoint,
+  collectSpentIds,
+  contextPressureThreshold,
+  entryToJsonLine,
+  estimateContextChars,
+  estimateContextSize,
+  findGitRoot,
+  formatTokens,
+  parseConfig,
+  parseUndoCount,
+  replaceGoldenSection,
+  resolveToolLoadout,
+  scopeKeyFor,
+  spliceGoldenSection,
+  toLlmMessages,
+  truncateStoreContent,
+  type AnyMessage,
+  type GoldenConfig,
+  type GoldenEntry,
+  type KvAnchor,
+} from "./golden-core.ts";
+
+import {
+  applyPlatonicEjection,
+  buildEmergencyFacts,
+  compactionGate,
+  contextStatusText,
+  coverageFromPlatonic,
+  EMERGENCY_LEVELS,
+  emergencyFold,
+  extractTranscriptFacts,
+  factsFromEntries,
+  parsePlatonicConfig,
+  payloadsFromEntries,
+  parseSummaryFacts,
+  recallPayload,
+  renderPlatonic,
+  type GateResult,
+  type GoldenFact,
+  type PlatonicConfig,
+} from "./platonic-core.ts";
+
+const GOLDEN_SECTION_NAME = "golden";
+
+interface PEntry extends GoldenEntry {
+  facts?: GoldenFact[];
+  payloads?: Record<string, string>;
+  gate?: { allow: boolean; score: number; k: number; reasons: string[] };
+}
+
+interface State {
+  cfg: GoldenConfig;
+  pcfg: PlatonicConfig;
+  entries: PEntry[];
+  seq: number;
+  cwd: string;
+  runSystemPrompt?: string;
+  runGoldenRender?: string;
+  wireSystem?: string;
+  wireTools?: unknown[];
+  ckptInFlight: boolean;
+  ckptPromise?: Promise<void>;
+  lastCkptStatus?: string;
+  lastGate?: GateResult;
+  lastCompactAt?: number;
+  kvAnchor?: KvAnchor;
+  contextEstimateFactor: number;
+  contextEstimateModelKey?: string;
+  pendingContextEstimate?: { modelKey: string; tokens: number };
+}
+
+function resolveStorePath(cfg: GoldenConfig, cwd: string): string {
+  const gitRoot = cfg.scope === "git" ? findGitRoot(cwd, existsSync) : null;
+  const key = scopeKeyFor(cfg, cwd, gitRoot);
+  const rel = cfg.goldenStoreRel;
+  const base = isAbsolute(rel) ? dirname(rel) : join(getAgentDir(), dirname(rel));
+  return key ? join(base, key, basename(rel)) : join(base, basename(rel));
+}
+
+function loadConfig(): { cfg: GoldenConfig; pcfg: PlatonicConfig } {
+  const explicit = process.env.PI_GOLDEN_CONFIG;
+  const candidates = explicit ? [explicit] : [join(getAgentDir(), "golden-context", "config.json")];
+  let raw: Record<string, unknown> = {};
+  for (const p of candidates) {
+    try {
+      if (existsSync(p)) { raw = JSON.parse(readFileSync(p, "utf8")) as Record<string, unknown>; break; }
+    } catch { /* fall through */ }
+  }
+  return {
+    cfg: parseConfig(raw),
+    pcfg: parsePlatonicConfig(raw.platonic ?? raw),
+  };
+}
+
+/** Preserve the platonic extensions (facts/payloads/gate) that parseGoldenLine drops. */
+function parsePLine(line: string): PEntry | null {
+  const t = line.trim();
+  if (!t) return null;
+  try {
+    const o = JSON.parse(t) as Record<string, unknown>;
+    if (typeof o.seq !== "number" || typeof o.text !== "string") return null;
+    const e: PEntry = {
+      seq: o.seq as number,
+      ts: typeof o.ts === "number" ? o.ts : 0,
+      kind: (["record", "distill", "churn", "discard", "checkpoint"].includes(String(o.kind)) ? o.kind : "record") as GoldenEntry["kind"],
+      text: o.text as string,
+      spend: Array.isArray(o.spend) ? (o.spend as unknown[]).filter((x): x is string => typeof x === "string") : [],
+    };
+    if (typeof o.coveredTs === "number") e.coveredTs = o.coveredTs;
+    if (typeof o.keepTs === "number") e.keepTs = o.keepTs;
+    if (Array.isArray(o.facts)) e.facts = o.facts as GoldenFact[];
+    if (o.payloads && typeof o.payloads === "object") e.payloads = o.payloads as Record<string, string>;
+    if (o.gate && typeof o.gate === "object") e.gate = o.gate as PEntry["gate"];
+    return e;
+  } catch { return null; }
+}
+
+function pLine(e: PEntry): string {
+  const ordered: Record<string, unknown> = {
+    seq: e.seq, ts: e.ts, kind: e.kind, text: e.text, spend: [...e.spend].sort(),
+  };
+  if (e.coveredTs !== undefined) ordered.coveredTs = e.coveredTs;
+  if (e.keepTs !== undefined) ordered.keepTs = e.keepTs;
+  if (e.facts?.length) ordered.facts = e.facts;
+  if (e.payloads && Object.keys(e.payloads).length) ordered.payloads = e.payloads;
+  if (e.gate) ordered.gate = e.gate;
+  return JSON.stringify(ordered);
+}
+
+function loadEntries(storePath: string): { entries: PEntry[]; seq: number } {
+  try {
+    if (!existsSync(storePath)) return { entries: [], seq: 0 };
+    const entries = readFileSync(storePath, "utf8").split("\n").map(parsePLine).filter((e): e is PEntry => e !== null);
+    return { entries, seq: entries.reduce((m, e) => Math.max(m, e.seq + 1), 0) };
+  } catch { return { entries: [], seq: 0 }; }
+}
+
+function loadStore(storePath: string): { entries: PEntry[]; seq: number } {
+  const cur = loadEntries(storePath);
+  let seq = cur.seq;
+  try {
+    const undone = join(dirname(storePath), "golden.undone.jsonl");
+    if (existsSync(undone)) {
+      for (const l of readFileSync(undone, "utf8").split("\n")) {
+        const e = parsePLine(l);
+        if (e) seq = Math.max(seq, e.seq + 1);
+      }
+    }
+  } catch { /* best effort */ }
+  return { entries: cur.entries, seq };
+}
+
+function ensureDir(p: string): void {
+  const d = dirname(p);
+  if (!existsSync(d)) mkdirSync(d, { recursive: true });
+}
+
+async function appendLine(storePath: string, line: string): Promise<void> {
+  await withFileMutationQueue(storePath, async () => {
+    await appendFile(storePath, `${line}\n`, "utf8");
+  });
+}
+
+function report(ctx: ExtensionCommandContext, title: string, body: string): void {
+  const lines = `${title}\n${body}`.split("\n");
+  try { ctx.ui.setWidget("golden-report", lines); } catch { /* no widget */ }
+  try { ctx.ui.notify(lines.join("\n"), "info"); } catch { /* no notify */ }
+}
+
+/** Evidence prompt grounded in §3/§5 of the paper: dense, absolute, relation-preserving. */
+const PLATONIC_EVIDENCE_SYSTEM =
+  "You write the durable task model for a coding agent that will re-read it cold with no access " +
+  "to this conversation. Convert the evidence below into DENSE, SELF-CONTAINED facts. " +
+  "Every line must start with exactly one tag: [fact] (durable decision/path/verified result), " +
+  "[open] (unverified or unresolved — needs evidence later), [conflict] (contradiction or failed " +
+  "attempt), or [superseded] (no longer true). " +
+  "State everything absolutely: name files, commands, values, and tool ids; never write 'the user " +
+  "above', 'this turn', 'the plan', or 'as discussed'. " +
+  "For every tool output that mattered, write at least one line naming the tool and its short id " +
+  "(e.g. 'bash #a1b2c3d4: make -j8 passed with 20 warnings'). " +
+  "Prefer several short dense lines over one long one. Preserve relations: which evidence supports " +
+  "which decision, and what remains open. Never narrate the process. " +
+  "Reply with tagged lines only — no preamble, no headings.";
+
+export default function platonicContextExtension(pi: ExtensionAPI): void {
+  const loaded = loadConfig();
+  const state: State = {
+    cfg: loaded.cfg, pcfg: loaded.pcfg, entries: [], seq: 0,
+    cwd: process.cwd(), ckptInFlight: false, contextEstimateFactor: 1,
+  };
+
+  // pi freezes the tool list at session start. A long-running session can predate a
+  // newly registered tool, so telemetry must check the ACTIVE list before naming one.
+  const availableTool = (name: string): boolean => {
+    const fn = (pi as unknown as { getActiveTools?: () => string[] }).getActiveTools;
+    return typeof fn === "function" ? fn.call(pi).includes(name) : true; // stub → assume registered
+  };
+
+  const facts = (): GoldenFact[] => factsFromEntries(state.entries);
+  const coverage = () => coverageFromPlatonic(state.entries);
+  const spent = (): Set<string> => collectSpentIds(state.entries as GoldenEntry[]);
+
+  function liveMessages(ctx: { sessionManager: { getBranch(): SessionEntry[] } }): AnyMessage[] {
+    return buildSessionContext(ctx.sessionManager.getBranch() as never).messages as unknown as AnyMessage[];
+  }
+
+  function adoptScope(cwd: unknown): void {
+    if (typeof cwd !== "string" || !cwd || cwd === state.cwd) return;
+    state.cwd = cwd;
+    const p = resolveStorePath(state.cfg, cwd);
+    ensureDir(p);
+    const loadedStore = loadStore(p);
+    state.entries = loadedStore.entries;
+    state.seq = loadedStore.seq;
+  }
+
+  async function commitEntry(e: PEntry): Promise<PEntry> {
+    const p = resolveStorePath(state.cfg, state.cwd);
+    ensureDir(p);
+    await appendLine(p, pLine(e));
+    state.entries.push(e);
+    return e;
+  }
+
+  function checkpointFloor(): number {
+    for (let i = state.entries.length - 1; i >= 0; i--) {
+      const e = state.entries[i];
+      if (e.kind === "checkpoint" && e.coveredTs !== undefined) return e.coveredTs;
+    }
+    return Number.NEGATIVE_INFINITY;
+  }
+
+  // ---- evidence call (reasoning OFF; the task is extraction, not thinking) ----
+  async function callEvidence(ctx: EvidenceContext, input: string): Promise<string> {
+    const model = ctx.model;
+    const registry = ctx.modelRegistry;
+    if (!model || !registry) throw new Error("no model/registry for evidence call");
+    const auth = await registry.getApiKeyAndHeaders(model);
+    if (auth.ok === false) throw new Error("no API key for evidence call");
+    const stream = registry.streamSimple(model, {
+      systemPrompt: PLATONIC_EVIDENCE_SYSTEM,
+      messages: [{ role: "user", content: [{ type: "text", text: input }], timestamp: Date.now() }],
+    } as never, {
+      maxTokens: state.cfg.summaryMaxTokens,
+      reasoning: "off",
+      cacheRetention: "none",
+      timeoutMs: 20_000,
+      apiKey: auth.apiKey,
+      headers: auth.headers,
+      env: auth.env,
+    } as never);
+    const res = await stream.result();
+    return (res.content ?? [])
+      .filter((b) => b && b.type === "text" && typeof b.text === "string")
+      .map((b) => b.text as string)
+      .join("\n")
+      .trim()
+      .slice(0, 4096);
+  }
+
+  async function commitCheckpoint(
+    ctx: EvidenceContext,
+    messages: AnyMessage[],
+    force: boolean,
+    mode: "knowledge" | "emergency" = "knowledge",
+    capturedPayloads: Record<string, string> = {},
+  ): Promise<PEntry | null> {
+    if (state.ckptInFlight || !messages.length) return null;
+    const plan = collectCheckpoint(messages, checkpointFloor(), state.cfg);
+    if (!plan.coveredMessages.length) return null;
+    // Idempotence: a repeated call over an already-covered turn must be a no-op, even
+    // with force=true. Otherwise a model that retries golden_compact in a loop would
+    // append a checkpoint per attempt (the 100-entry store failure).
+    const last = state.entries[state.entries.length - 1];
+    if (last?.kind === "checkpoint" && last.keepTs !== undefined &&
+        plan.coveredMessages.every((m) => (typeof m.timestamp === "number" ? m.timestamp : 0) <= last.keepTs)) {
+      return null;
+    }
+    if (!force && mode === "knowledge" && state.cfg.checkpointPolicy === "with-tools" && plan.toolCallIds.length === 0) return null;
+
+    state.ckptInFlight = true;
+    try {
+      const transcript = extractTranscriptFacts(plan.coveredMessages, plan.coveredTs);
+
+      // EMERGENCY: the window is full. Do NOT run the knowledge gate here — a gate that
+      // blocks compaction at exactly the moment it is needed would grow the request until
+      // the provider truncates it. Build a deterministic fact skeleton, capture every
+      // tool output off-wire, and let the emergency fold do the aggressive reduction.
+      if (mode === "emergency") {
+        const efacts = buildEmergencyFacts(plan.coveredMessages, plan.purgeThroughTs);
+        const known = payloadsFromEntries(state.entries);
+        const entry: PEntry = {
+          seq: state.seq++, ts: Date.now(), kind: "checkpoint",
+          text: `[emergency] ${efacts.length} fact(s); knowledge gate bypassed to fit the context window`,
+          spend: plan.toolCallIds,
+          coveredTs: plan.coveredTs, keepTs: plan.keepTextTs,
+          facts: efacts,
+          // Append-only payload index: each verbatim body is stored once, never copied
+          // into every later checkpoint (that made the store 30 MB for 76 checkpoints).
+          payloads: Object.fromEntries(
+            Object.entries({ ...transcript.payloads, ...capturedPayloads }).filter(([k]) => !known[k]),
+          ),
+          gate: { allow: false, score: 0, k: state.pcfg.alignmentK,
+            reasons: ["emergency fold: knowledge gate bypassed at the context-window boundary"] },
+        };
+        const committed = await commitEntry(entry);
+        state.lastGate = { allow: false, reasons: entry.gate?.reasons ?? [],
+          alignment: { score: 0, paired: 0, totalSource: 0, perFact: [] } };
+        state.lastCkptStatus = `ckpt [${committed.seq}] · EMERGENCY · facts ${efacts.length} · payloads ${Object.keys(entry.payloads ?? {}).length}`;
+        ctx.ui?.setStatus?.("golden", state.lastCkptStatus);
+        return committed;
+      }
+
+      const evidence = await callEvidence(ctx,
+        `Turn evidence (tool outputs vs. assistant reasoning):\n\n${plan.evidenceInput}\n\n` +
+        `Write dense tagged facts. Cover every tool output by tool id. Aim for ~${state.cfg.summaryTargetTokens} tokens; hard cap ${state.cfg.summaryMaxTokens}.`,
+      );
+      const summary = parseSummaryFacts(evidence, plan.purgeThroughTs);
+      const gate = compactionGate({ transcript, summary, cfg: state.pcfg });
+      state.lastGate = gate;
+
+      if (!gate.allow) {
+        try { ctx.ui?.notify?.(`golden: checkpoint SKIPPED (no purge) — ${gate.reasons.join("; ").slice(0, 220)}`, "warning"); } catch { /* no UI */ }
+        return null;
+      }
+
+      // Canonical text is retained for audit; the rendered prompt uses facts only.
+      const text = `${plan.userTexts.map((p) => `[user] ${p.text}`).join("\n")}\n` +
+        `${plan.replyTexts.map((p) => `[reply] ${p.text}`).join("\n")}\n` +
+        `${plan.callLines.join("\n")}\n[evidence] ${evidence}`.trim();
+      const entry: PEntry = {
+        seq: state.seq++, ts: Date.now(), kind: "checkpoint", text,
+        spend: plan.toolCallIds,
+        coveredTs: plan.coveredTs, keepTs: plan.keepTextTs,
+        facts: summary.facts,
+        payloads: transcript.payloads,
+        gate: { allow: true, score: gate.alignment.score, k: state.pcfg.alignmentK, reasons: [] },
+      };
+      const committed = await commitEntry(entry);
+      state.lastCkptStatus = `ckpt [${committed.seq}] · align ${gate.alignment.score.toFixed(2)} · facts ${summary.facts.length}`;
+      ctx.ui?.setStatus?.("golden", state.lastCkptStatus);
+      return committed;
+    } catch (err) {
+      try { ctx.ui?.notify?.(`golden checkpoint skipped: ${err instanceof Error ? err.message : String(err)}`, "warning"); } catch { /* no UI */ }
+      return null;
+    } finally {
+      state.ckptInFlight = false;
+      ctx.ui?.setStatus?.("golden", undefined);
+    }
+  }
+
+  // ---- hooks ----
+  pi.on("session_start", async (_e, ctx) => {
+    const l = loadConfig();
+    state.cfg = l.cfg; state.pcfg = l.pcfg;
+    const cwd = typeof ctx?.cwd === "string" && ctx.cwd ? ctx.cwd : process.cwd();
+    state.cwd = cwd;
+    const p = resolveStorePath(state.cfg, cwd);
+    ensureDir(p);
+    const loadedStore = loadStore(p);
+    state.entries = loadedStore.entries;
+    state.seq = loadedStore.seq;
+  });
+
+  pi.on("before_agent_start", (event, ctx) => {
+    adoptScope(ctx?.cwd);
+    state.runSystemPrompt = event.systemPrompt;
+    const section = renderPlatonic(facts(), state.pcfg);
+    state.runGoldenRender = section;
+    if (section) event.systemPromptOptions.sections[GOLDEN_SECTION_NAME] = section;
+  });
+
+  pi.on("context", async (event, ctx) => {
+    if (!state.cfg.enabled) return;
+    adoptScope(ctx?.cwd);
+    const messages = (event as { messages?: AnyMessage[] }).messages ?? [];
+    const projected = toLlmMessages(messages);
+    const tools = resolveToolLoadout(messages);
+    const toolBytes = Buffer.byteLength(JSON.stringify(tools.length ? tools : (state.wireTools ?? [])), "utf8");
+    const render = renderPlatonic(facts(), state.pcfg);
+    const system = state.wireSystem
+      ? replaceGoldenSection(state.wireSystem, render) ?? state.wireSystem
+      : spliceGoldenSection(state.runSystemPrompt ?? "", state.runGoldenRender ?? "", render) ?? state.runSystemPrompt ?? "";
+
+    const modelKey = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : "";
+    if (modelKey !== state.contextEstimateModelKey) {
+      state.contextEstimateModelKey = modelKey;
+      state.contextEstimateFactor = 1;
+      state.kvAnchor = undefined;
+      state.pendingContextEstimate = undefined;
+    }
+
+    let cov = coverage();
+    let res = applyPlatonicEjection(messages, state.cfg, spent(), cov, facts());
+    const estimate = estimateContextSize(system, toLlmMessages(res.messages), state.kvAnchor, toolBytes);
+    const preflight = applyContextEstimateCorrection(estimate, state.kvAnchor?.tokens ?? 0, state.contextEstimateFactor);
+    const window = ctx.model?.contextWindow ?? 0;
+    const threshold = window
+      ? contextPressureThreshold(window, state.cfg.contextFullPct, state.cfg.contextOutputReserveTokens, state.cfg.contextSafetyMarginTokens)
+      : Infinity;
+    // Fire well before the provider limit: the anchor-based delta can hide thousands of
+    // tokens when a single oversized tool result lands in the same agent turn.
+    const emergencyBudget = window ? Math.min(threshold, (window * state.pcfg.emergencyBudgetPct) / 100) : Infinity;
+    // Emergency is a ONE-SHOT RECOVERY, not a permanent mode. The anchor records a past
+    // request (in this project ~50k tokens) and would re-trigger the fold on every
+    // subsequent turn — making the agent permanently blind to its own tool outputs.
+    // Use only the CURRENT full-wire estimate here; the anchor still drives the ordinary
+    // knowledge trigger above.
+    const safetyFactor = Math.max(state.pcfg.emergencyEstimateSafety, state.contextEstimateFactor);
+    const fullWireTokens = ((estimateContextChars(system, toLlmMessages(res.messages)) + toolBytes) / 4) * safetyFactor;
+    const emergencyPressure = fullWireTokens;
+    let emergencyFolded = false;
+    if (state.cfg.autoCheckpoint && emergencyPressure >= emergencyBudget) {
+      emergencyFolded = true;
+      // Budget-based escalation: size the FULL wire (system + folded messages + tools),
+      // never the anchor-based delta. A safety factor covers tokenizer variance (code is
+      // often ~3 chars/token here, not 4). Escalate levels until the whole request fits.
+      // Include the NEW turn's facts so handles resolve instead of saying "unlinked".
+      const allFacts = [...facts(), ...buildEmergencyFacts(messages, Date.now())];
+      let chosen = emergencyFold(messages, allFacts, 0, state.pcfg.emergencyTailResultChars, state.seq);
+      for (let level = 0; level < EMERGENCY_LEVELS.length; level++) {
+        const attempt = emergencyFold(messages, allFacts, level, state.pcfg.emergencyTailResultChars, state.seq);
+        chosen = attempt;
+        const wireTokens = ((estimateContextChars(system, toLlmMessages(attempt.messages)) + toolBytes) / 4) * safetyFactor;
+        if (wireTokens < emergencyBudget) break;
+      }
+      // Store each verbatim payload ONCE, not a full cumulative copy per checkpoint.
+      const known = payloadsFromEntries(state.entries);
+      const freshPayloads = Object.fromEntries(Object.entries(chosen.payloads).filter(([k]) => !known[k]));
+      await commitCheckpoint(ctx as EvidenceContext, projected, true, "emergency", freshPayloads);
+      res = {
+        messages: chosen.messages,
+        ejected: chosen.ejected,
+        reasoningStripped: chosen.reasoningStripped,
+        factRefs: chosen.ejected + chosen.trimmed,
+        bytesRemoved: chosen.bytesRemoved,
+      };
+    }
+
+    const wireEst = Math.ceil((estimateContextChars(system, toLlmMessages(res.messages)) + toolBytes) / 4);
+    state.pendingContextEstimate = { modelKey, tokens: wireEst };
+
+    // Telemetry goes at the TAIL as a harness-authored user note, never in the system
+    // prefix — the golden section must stay byte-stable for the prompt cache. It gives
+    // the model an explicit decision rule (compact now / pin what it already verified)
+    // instead of letting it re-derive settled facts until the response truncates.
+    const last = state.entries[state.entries.length - 1];
+    const usage = ctx.getContextUsage?.();
+    const status = contextStatusText({
+      window,
+      measuredTokens: state.kvAnchor?.tokens,
+      measuredPercent: usage?.percent ?? undefined,
+      // Real measured prompt usage when available — never the inflated emergency
+      // estimate (that caused false CRITICAL notes at ~25% actual usage).
+      wireTokens: Math.round(state.kvAnchor?.tokens ?? wireEst),
+      budgetTokens: window > 0
+        ? window - state.cfg.contextOutputReserveTokens - state.cfg.contextSafetyMarginTokens
+        : 0,
+      lastSeq: last?.seq,
+      lastKind: last?.kind,
+      payloads: Object.keys(payloadsFromEntries(state.entries)).length,
+      emergencyActive: emergencyFolded,
+      compactTool: availableTool("golden_compact"),
+      rememberTool: availableTool("golden_remember"),
+    });
+    const statusMessage: AnyMessage = {
+      role: "user", content: [{ type: "text", text: status }], timestamp: Date.now(),
+    };
+    // A clipped tail result counts as a change too: otherwise pi discards the fold and
+    // sends the original 51k-char body (the exact 75k-token failure).
+    return { messages: [...res.messages, statusMessage] as never };
+  });
+
+  pi.on("agent_settled", (_e, ctx) => {
+    if (!state.cfg.enabled || !state.cfg.autoCheckpoint || state.ckptInFlight) return;
+    const messages = liveMessages(ctx);
+    state.ckptPromise = commitCheckpoint(ctx as EvidenceContext, messages, false)
+      .finally(() => { state.ckptPromise = undefined; });
+  });
+
+  pi.on("session_before_compact", async (event, ctx) => {
+    if (!state.cfg.enabled || !state.cfg.takeoverCompaction) return;
+    if (state.ckptPromise) await Promise.race([state.ckptPromise, new Promise((r) => setTimeout(r, 10_000))]);
+    const branch = (event as { branchEntries?: SessionEntry[] }).branchEntries ?? ctx.sessionManager.getBranch();
+    const branchMessages = buildSessionContext(branch as never).messages as unknown as AnyMessage[];
+    let entry = await commitCheckpoint(ctx as EvidenceContext, toLlmMessages(branchMessages), true);
+    if (!entry) {
+      // The knowledge gate blocked — but compaction at a full window must still happen.
+      // Fall through to the emergency operator instead of cancelling the request.
+      const ef = emergencyFold(
+        branchMessages,
+        [...facts(), ...buildEmergencyFacts(branchMessages, Date.now())],
+        EMERGENCY_LEVELS.length - 1,
+        state.pcfg.emergencyTailResultChars,
+        state.seq,
+      );
+      entry = await commitCheckpoint(ctx as EvidenceContext, toLlmMessages(branchMessages), true, "emergency", ef.payloads);
+      if (!entry) return { cancel: true };
+    }
+    let firstKeptEntryId: string | undefined;
+    for (let i = branch.length - 1; i >= 0; i--) {
+      const e = branch[i] as { id?: string; message?: { role?: string; timestamp?: number } };
+      if (e.message?.role === "assistant" && e.id && (entry.keepTs === undefined || e.message.timestamp === entry.keepTs)) {
+        firstKeptEntryId = e.id; break;
+      }
+    }
+    if (!firstKeptEntryId) return { cancel: true };
+    return {
+      compaction: {
+        summary: `Golden${entry.gate?.allow === false ? " EMERGENCY" : ""} checkpoint [${entry.seq}]: folded into the <golden> task model; verbatim tool outputs remain off-wire and are reachable via golden_recall.`,
+        firstKeptEntryId,
+        tokensBefore: (event as { preparation?: { tokensBefore?: number } }).preparation?.tokensBefore ?? 0,
+        usage: undefined,
+        details: { readFiles: [], modifiedFiles: [] },
+      },
+    };
+  });
+
+  pi.on("message_end", (event, ctx) => {
+    if (!state.cfg.enabled) return;
+    const m = event.message as { role?: string; timestamp?: number; usage?: { input?: number; cacheRead?: number; cacheWrite?: number } };
+    const promptTok = m.role === "assistant" && m.usage
+      ? (m.usage.input ?? 0) + (m.usage.cacheRead ?? 0) + (m.usage.cacheWrite ?? 0) : 0;
+    if (promptTok > 0) {
+      const key = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : "";
+      const pending = state.pendingContextEstimate;
+      if (pending && pending.modelKey === key && pending.tokens > 0) {
+        state.contextEstimateFactor = Math.max(state.contextEstimateFactor, Math.min(2, promptTok / pending.tokens));
+      }
+      state.pendingContextEstimate = undefined;
+      state.kvAnchor = {
+        tokens: promptTok, ts: m.timestamp ?? Date.now(),
+        systemChars: Buffer.byteLength(state.wireSystem ?? state.runSystemPrompt ?? "", "utf8"),
+        toolSchemaBytes: Buffer.byteLength(JSON.stringify(state.wireTools ?? []), "utf8"),
+      };
+    }
+    if (state.lastCkptStatus && !state.lastCkptStatus.includes("measured") && promptTok > 0) {
+      state.lastCkptStatus = `${state.lastCkptStatus} · measured ${formatTokens(promptTok)} tok`;
+      ctx.ui?.setStatus?.("golden", state.lastCkptStatus);
+    }
+  });
+
+  pi.on("before_provider_request", (event) => {
+    const p = event.payload as { messages?: { role?: string; content?: unknown }[]; tools?: unknown[] } | undefined;
+    if (Array.isArray(p?.tools)) state.wireTools = p.tools;
+    const first = p?.messages?.[0];
+    if (first && (first.role === "system" || first.role === "developer")
+      && typeof first.content === "string" && first.content && Array.isArray(p?.tools) && p.tools.length) {
+      state.wireSystem = first.content;
+    }
+  });
+
+  // ---- recall tool: makes every eject handle resolvable ----
+  pi.registerTool({
+    name: "golden_recall",
+    label: "Recall verbatim tool output from golden",
+    description: "Retrieve the verbatim output of an ejected tool result by its short tool-call id. Use when a [golden] ... recall('id') handle needs the exact result.",
+    promptSnippet: "Recall the verbatim output of an ejected tool result.",
+    parameters: Type.Object({ id: Type.String({ description: "tool-call id or its first 8 characters" }) }),
+    async execute(_id, params) {
+      const id = String(params.id ?? "");
+      const index = payloadsFromEntries(state.entries);
+      const keys = Object.keys(index);
+      // Exact id first, then unambiguous prefix — never a coincidental first match.
+      const key = keys.find((k) => k === id)
+        ?? keys.find((k) => k.startsWith(id))
+        ?? keys.find((k) => k.slice(0, 8) === id || id.startsWith(k.slice(0, 8)));
+      const text = key ? index[key] : undefined;
+      return {
+        content: [{ type: "text", text: text
+          ? `golden_recall('${id}') → ${key}\n${text.length} chars of verbatim output:\n\n${text.slice(0, 200000)}`
+          : `No verbatim payload found for '${id}'. Provide the full tool-call id or its 8-char prefix from the handle.` }],
+        details: { found: !!text, key },
+      } as never;
+    },
+  });
+
+  pi.registerTool({
+    name: "golden_remember",
+    label: "Pin a verified fact into the golden task model",
+    description:
+      "Store a fact you have already verified so you do not have to re-derive it later. " +
+      "Use for confirmed API signatures, paths, decisions, and settled results. " +
+      "Facts are rendered in the <golden> task model on every future turn.",
+    promptSnippet: "Pin an already-verified fact into durable golden context.",
+    parameters: Type.Object({
+      text: Type.String({ description: "Dense, absolute, self-contained fact — name files, symbols, line numbers, values." }),
+      kind: Type.Optional(Type.Union([
+        Type.Literal("fact"), Type.Literal("open"), Type.Literal("conflict"), Type.Literal("superseded"),
+      ], { description: "fact (default) = settled; open = unverified; conflict = contradicted; superseded = no longer true" })),
+    }),
+    async execute(_id, params) {
+      const kind = String(params.kind ?? "fact");
+      const text = String(params.text ?? "").trim();
+      if (!text) return { content: [{ type: "text", text: "golden_remember: empty fact rejected." }], details: { ok: false } } as never;
+      const parsed = parseSummaryFacts(`[${kind}] ${text}`, Date.now());
+      if (!parsed.ok) {
+        return { content: [{ type: "text", text: `golden_remember rejected: ${parsed.reason ?? "invalid fact"}` }], details: { ok: false } } as never;
+      }
+      const entry: PEntry = {
+        seq: state.seq++, ts: Date.now(), kind: "record", text, spend: [],
+        facts: parsed.facts,
+        gate: { allow: true, score: 1, k: state.pcfg.alignmentK, reasons: [] },
+      };
+      await commitEntry(entry);
+      return {
+        content: [{ type: "text", text: `golden_remember: pinned [${entry.seq}] ${parsed.facts[0]?.id} — ${text.slice(0, 200)}` }],
+        details: { ok: true, seq: entry.seq, id: parsed.facts[0]?.id },
+      } as never;
+    },
+  });
+
+  pi.registerTool({
+    name: "golden_compact",
+    label: "Compact the current context on demand",
+    description:
+      "Run golden compaction now. Use when context telemetry says HIGH or CRITICAL. " +
+      "mode=knowledge (default) does the gated evidence pass; mode=emergency is the " +
+      "aggressive full-window fold. Idempotent: repeated calls within the cooldown, or " +
+      "with no new work since the last checkpoint, do nothing.",
+    promptSnippet: "Compact context now (knowledge or emergency mode).",
+    parameters: Type.Object({
+      mode: Type.Optional(Type.Union([Type.Literal("knowledge"), Type.Literal("emergency")],
+        { description: "knowledge = gated evidence pass; emergency = aggressive overflow fold" })),
+    }),
+    async execute(_id, params, _signal, _onUpdate, ctx) {
+      const now = Date.now();
+      const since = state.lastCompactAt === undefined ? Infinity : now - state.lastCompactAt;
+      if (since < state.pcfg.compactCooldownMs) {
+        return {
+          content: [{ type: "text", text: `golden_compact: no-op — last compact was ${Math.round(since)}ms ago (cooldown ${state.pcfg.compactCooldownMs}ms).` }],
+          details: { ok: true, noop: true, reason: "cooldown" },
+        } as never;
+      }
+      if (state.ckptInFlight || state.ckptPromise) {
+        return {
+          content: [{ type: "text", text: "golden_compact: no-op — a checkpoint is already in flight." }],
+          details: { ok: true, noop: true, reason: "in-flight" },
+        } as never;
+      }
+      const mode = params.mode === "emergency" ? "emergency" : "knowledge";
+      if (mode === "emergency") {
+        const p = ctx.getContextUsage?.()?.percent;
+        if (typeof p === "number" && p < 50) {
+          return {
+            content: [{ type: "text", text: `golden_compact: no-op — measured context usage is ${p.toFixed(0)}%, not a full window. Use mode=knowledge for a normal checkpoint.` }],
+            details: { ok: true, noop: true, reason: "not-full" },
+          } as never;
+        }
+      }
+      state.lastCompactAt = now;
+      const messages = toLlmMessages(liveMessages(ctx));
+      let entry: PEntry | null = null;
+      let note = "";
+      if (mode === "emergency") {
+        const allFacts = [...facts(), ...buildEmergencyFacts(messages, now)];
+        const ef = emergencyFold(messages, allFacts, EMERGENCY_LEVELS.length - 1, state.pcfg.emergencyTailResultChars, state.seq);
+        entry = await commitCheckpoint(ctx as EvidenceContext, messages, true, "emergency", ef.payloads);
+        note = `emergency fold: ${ef.ejected} result(s) collapsed, ${ef.trimmed} clipped, ${ef.reasoningStripped} reasoning block(s) stripped`;
+      } else {
+        entry = await commitCheckpoint(ctx as EvidenceContext, messages, true, "knowledge");
+        const g = state.lastGate;
+        if (!entry && g && !g.allow) note = `gate blocked (${g.reasons.join("; ").slice(0, 180)}) — nothing was purged; use mode=emergency at a full window`;
+      }
+      if (!entry) {
+        return {
+          content: [{ type: "text", text: `golden_compact: no-op — ${note || "nothing new to compact since the last checkpoint"}.` }],
+          details: { ok: true, noop: true, reason: note || "no-new-work" },
+        } as never;
+      }
+      const status = `golden_compact [${entry.seq}] ${mode}: ${entry.facts?.length ?? 0} fact(s), ${Object.keys(entry.payloads ?? {}).length} payload(s). ${note}`.trim();
+      return { content: [{ type: "text", text: status }], details: { ok: true, seq: entry.seq, mode } } as never;
+    },
+  });
+
+  // ---- commands ----
+  pi.registerCommand("golden-status", {
+    description: "Show platonic golden state: store, alignment gate, facts, payloads",
+    handler: async (_args, ctx) => {
+      const g = state.lastGate;
+      report(ctx, "golden-status", [
+        `mode: platonic (PI_GOLDEN_MODE=legacy for the old semantics)`,
+        `store: ${resolveStorePath(state.cfg, state.cwd)}`,
+        `entries: ${state.entries.length}, seq: ${state.seq}, facts: ${facts().length}`,
+        `payloads: ${Object.keys(coverage().payloads).length}`,
+        `gate: ${g ? `${g.allow ? "allow" : "block"} · align ${g.alignment.score.toFixed(2)} (${g.alignment.paired}/${g.alignment.totalSource} paired)` : "none yet"}`,
+        state.lastCkptStatus ?? "",
+      ].filter(Boolean).join("\n"));
+    },
+  });
+
+  pi.registerCommand("golden-alignment", {
+    description: "Show the last compaction gate's mutual-kNN alignment and paired facts",
+    handler: async (_args, ctx) => {
+      const g = state.lastGate;
+      if (!g) { report(ctx, "golden-alignment", "no checkpoint yet"); return; }
+      report(ctx, "golden-alignment", [
+        `score: ${g.alignment.score.toFixed(3)} (k=${state.pcfg.alignmentK}, floor=${state.pcfg.minAlignment})`,
+        `paired: ${g.alignment.paired}/${g.alignment.totalSource}`,
+        `decision: ${g.allow ? "compaction allowed" : "compaction blocked — nothing purged"}`,
+        ...g.alignment.perFact.map((p) => `  ${p.id}: ${p.score.toFixed(2)}`),
+      ].join("\n"));
+    },
+  });
+
+  pi.registerCommand("golden-render", {
+    description: "Show the exact <golden> bytes injected into the system prompt",
+    handler: async (_args, ctx) => {
+      const section = renderPlatonic(facts(), state.pcfg);
+      report(ctx, "golden-render", section
+        ? `${Buffer.byteLength(section, "utf8")} bytes (append-only)\n\n${section}`
+        : "(empty — no facts yet)");
+    },
+  });
+
+  pi.registerCommand("golden-eject", {
+    description: "Dry-run: what the platonic purge would change right now",
+    handler: async (_args, ctx) => {
+      const entries = ctx.sessionManager.getBranch()
+        .filter((e): e is Extract<SessionEntry, { type: "message" }> => e.type === "message")
+        .map((e) => e.message as never);
+      const res = applyPlatonicEjection(entries, state.cfg, spent(), coverage(), facts());
+      report(ctx, "golden-eject",
+        `would eject ${res.ejected} tool result(s), strip ${res.reasoningStripped} reasoning block(s), ` +
+        `~${res.bytesRemoved}B removed, ${res.factRefs} handle(s) with resolvable fact refs`);
+    },
+  });
+
+  pi.registerCommand("golden-commit", {
+    description: "Commit a fact by hand: /golden-commit <kind> <text> (kind = fact|open|conflict|superseded)",
+    handler: async (args, ctx) => {
+      const m = /^\s*(fact|open|conflict|superseded|evidence|entity)?\s*(.+)$/i.exec(args ?? "");
+      if (!m || !m[2]) { report(ctx, "golden-commit", "usage: /golden-commit <kind> <text>"); return; }
+      const parsed = parseSummaryFacts(`[${(m[1] ?? "fact").toLowerCase()}] ${m[2]}`, Date.now());
+      if (!parsed.ok) { report(ctx, "golden-commit", `rejected: ${parsed.reason}`); return; }
+      const entry: PEntry = {
+        seq: state.seq++, ts: Date.now(), kind: "record", text: m[2], spend: [],
+        facts: parsed.facts, gate: { allow: true, score: 1, k: state.pcfg.alignmentK, reasons: [] },
+      };
+      await commitEntry(entry);
+      report(ctx, "golden-commit", `Committed [${entry.seq}] fact ${parsed.facts[0]?.id}`);
+    },
+  });
+
+  pi.registerCommand("golden-undo", {
+    description: "Undo golden entries: /golden-undo [n] (default 1); popped lines are archived",
+    handler: async (args, ctx) => {
+      if (!state.cfg.enabled) { ctx.ui.notify("golden-undo: disabled", "warning"); return; }
+      const n = parseUndoCount(args ?? "");
+      if (n === 0) { ctx.ui.notify("golden-undo: nothing to undo", "info"); return; }
+      const p = resolveStorePath(state.cfg, state.cwd);
+      if (!existsSync(p)) { ctx.ui.notify("golden-undo: no store yet", "info"); return; }
+      const undone = join(dirname(p), "golden.undone.jsonl");
+      let removed: PEntry[] = [];
+      await withFileMutationQueue(p, async () => {
+        const cut = truncateStoreContent(readFileSync(p, "utf8"), n);
+        if (!cut.removed.length) return;
+        appendFileSync(undone, cut.removed.map((l) => `${l}\n`).join(""), "utf8");
+        writeFileSync(p, cut.keptText, "utf8");
+        removed = cut.removed.map(parsePLine).filter((e): e is PEntry => e !== null);
+      });
+      if (!removed.length) return;
+      const loadedStore = loadStore(p);
+      state.entries = loadedStore.entries;
+      state.seq = Math.max(state.seq, loadedStore.seq);
+      ctx.ui.notify(`golden-undo: removed ${removed.length} entr${removed.length === 1 ? "y" : "ies"}; archived to ${undone}`, "info");
+    },
+  });
+}
+
+type EvidenceContext = {
+  model?: unknown;
+  modelRegistry?: {
+    getApiKeyAndHeaders(model: unknown): Promise<{ ok?: boolean; apiKey?: string; headers?: unknown; env?: unknown }>;
+    streamSimple(model: unknown, context: unknown, options: unknown): {
+      result(): Promise<{ content?: { type?: string; text?: string }[] }>;
+    };
+  };
+  ui?: {
+    notify?: (message: string, kind?: string) => void;
+    setStatus?: (key: string, value?: string) => void;
+  };
+};
