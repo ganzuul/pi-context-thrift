@@ -155,10 +155,10 @@ const cfg = P.parsePlatonicConfig({ alignmentK: 2, minAlignment: 0.3 });
     { seq: 0, ts: 2, kind: "checkpoint", text: "", spend: [], coveredTs: 2, keepTs: 2,
       facts, payloads, gate: { allow: false, score: 0, k: 2, reasons: [] } },
   ]);
-  const rAllow = P.applyPlatonicEjection(mkMsg(1), { tailKeepToolResults: 0 }, new Set(), allowed, facts);
+  const rAllow = P.applyPlatonicEjection(mkMsg(1), { tailKeepToolResults: 0, recentThinkingKeep: 0 }, new Set(), allowed, facts);
   const rBlock = P.applyPlatonicEjection(mkMsg(1), { tailKeepToolResults: 0 }, new Set(), blocked, facts);
   check("ejection: allowed band collapses output", rAllow.ejected === 1 && rAllow.messages[0].content[0].text.startsWith("[golden]"));
-  check("ejection: handle carries fact id + recall key", /Fabc/.test(rAllow.messages[0].content[0].text) && /recall\('t1'\)/.test(rAllow.messages[0].content[0].text));
+  check("ejection: simplified out-guide handle with one recall key", /\[golden\] bash #t1 ejected; golden_recall\('t1'\)/.test(rAllow.messages[0].content[0].text));
   check("ejection: handle ref is resolvable via payload index", P.recallPayload([{ seq: 0, ts: 0, kind: "checkpoint", text: "", spend: [], payloads }], "t1") === "BUILD OK");
   check("ejection: allowed band strips reasoning", rAllow.reasoningStripped === 1);
   check("ejection: BLOCKED band leaves everything verbatim (no discontinuity)", rBlock.ejected === 0 && rBlock.reasoningStripped === 0 && rBlock.messages[0].content[0].text === "BUILD OK");
@@ -196,7 +196,7 @@ const cfg = P.parsePlatonicConfig({ alignmentK: 2, minAlignment: 0.3 });
   check("telemetry trusts measured usage over the inflated emergency estimate",
     /OK: continue/.test(measuredLow) && !/CRITICAL/.test(measuredLow));
   check("telemetry advises pinning verified facts when healthy", /golden_remember/.test(ok));
-  check("telemetry is marked as a harness note, not a user instruction", /harness-note='not from the user/.test(ok));
+  check("telemetry is marked as a harness note, not a user instruction", /harness='telemetry, not a user message/.test(ok));
 
 // ---- v0.4 schema split: stamp ≠ kind ≠ drawer; [fact] preserved ----
 {
@@ -224,7 +224,7 @@ const cfg = P.parsePlatonicConfig({ alignmentK: 2, minAlignment: 0.3 });
   check("render shows kind + stamp + drawer", /\[[a-z]+·[a-z]+·[A-Z]+\]/.test(rendered));
   const bare = P.renderPlatonic([{ id: "F9", kind: "decision", text: "a bare fact", refs: [], ts: 1 }], P.parsePlatonicConfig({}));
   check("fact without stamp/drawer renders as [kind] only", /- F9 \[decision\] a bare fact/.test(bare));
-  check("preamble speaks of stamps", rendered.includes("[superseded]") && rendered.includes("[open]"));
+  check("preamble speaks of stamps + out-guide", /superseded/.test(rendered) && /open item/.test(rendered) && rendered.includes("golden_recall"));
 }
 }
 
@@ -255,10 +255,60 @@ const cfg = P.parsePlatonicConfig({ alignmentK: 2, minAlignment: 0.3 });
     { window: 4000, reserve: 1000, margin: 0, usedTokens: 20000, now: 0 });
   check("protected + uncertified never evicted; fallback leaves verbatim + warns",
     prot.evicted.length === 0 && !prot.applied && prot.warnings.length > 0);
+  check("needsGuideCard when Q can't be met (FR-8 guide-card action)",
+    P.planEviction([t("a", "evidence", 100)], { window: 10000, reserve: 0, margin: 0, usedTokens: 50000, now: 0, theta0: 0.35, gamma: 1 }).needsGuideCard === true);
+  check("digestFacts guide card retains all refs (FR-9)",
+    P.digestFacts([{ id: "x", kind: "evidence", text: "t", refs: ["t1", "t2", "t3"], ts: 1 }], 1).refs.length === 3);
   check("θ(p) rises with pressure", P.planEviction([t("x", "entity", 1)], { window: 1000, reserve: 0, margin: 0, usedTokens: 900, now: 0, theta0: 0.5, gamma: 1 }).pressure > 0.5);
   check("evictionMode default pressure; 'off' reversible", P.parsePlatonicConfig({}).evictionMode === "pressure" && P.parsePlatonicConfig({ evictionMode: "off" }).evictionMode === "off");
   check("config defaults minLeaseValue 0.35 gamma 1 β 0.7", P.parsePlatonicConfig({}).minLeaseValue === 0.35 && P.parsePlatonicConfig({}).valueGamma === 1 && P.parsePlatonicConfig({}).idleOccupancyTarget === 0.7);
   check("minAlignmentMargin default 0.15", P.parsePlatonicConfig({}).minAlignmentMargin === 0.15);
+}
+
+// ---- "yes" scenario: user + answered-assistant conserved across emergency + restart ----
+{
+  const msgs = [
+    { role: "user", content: [{ type: "text", text: "original task: integrate energy label into status area" }], timestamp: 1 },
+    { role: "assistant", content: [{ type: "thinking", thinking: "SECRET" }, { type: "toolCall", id: "t1", name: "bash", arguments: {} }], timestamp: 2 },
+    { role: "toolResult", toolCallId: "t1", toolName: "bash", content: [{ type: "text", text: "X".repeat(8000) }], timestamp: 3 },
+    { role: "assistant", content: [{ type: "text", text: "Should I replace the widget with a footer?" }], timestamp: 4 },
+    { role: "system", content: "", timestamp: 5 },
+    { role: "user", content: [{ type: "text", text: "yes" }], timestamp: 6 },
+  ];
+  const f = P.emergencyFold(msgs, P.buildEmergencyFacts(msgs, 0), 2, 2000);
+  const textOf = (m) => (m.content ?? []).filter((b) => b?.type === "text").map((b) => b.text).join(" ");
+  check("emergency conserves ALL user messages incl. original instruction + bare 'yes'",
+    textOf(f.messages[0]).includes("original task") && textOf(f.messages.at(-1)) === "yes");
+  check("emergency conserves the assistant turn a short reply answers ('what yes means')",
+    textOf(f.messages[3]) === "Should I replace the widget with a footer?");
+  check("emergency still strips reasoning + collapses the big tool output",
+    f.reasoningStripped === 1 && (f.ejected + f.trimmed) >= 1 && !f.messages[2].content.some((b) => b?.type === "thinking"));
+}
+
+// ---- staged retention + memory rotation + problem-solving scaffolding (v0.4+) ----
+{
+  // stage-1: keep last T=2 thinking + last O=1 output; emergency overrides
+  check("config: recentThinkingKeep=2 recentOutputKeep=1 emergencyOutputKeep=2 memoryKeep=20",
+    P.parsePlatonicConfig({}).recentThinkingKeep === 2 && P.parsePlatonicConfig({}).recentOutputKeep === 1 &&
+    P.parsePlatonicConfig({}).emergencyOutputKeep === 2 && P.parsePlatonicConfig({}).memoryKeep === 20);
+  // recent thinking not stripped; recentOutputKeep=1 protects only last output
+  const m = [
+    { role: "assistant", content: [{ type: "thinking", thinking: "keepme" }, { type: "text", text: "a" }], timestamp: 1 },
+    { role: "toolResult", toolCallId: "t1", toolName: "bash", content: [{ type: "text", text: "OUT1" }], timestamp: 2 },
+    { role: "assistant", content: [{ type: "thinking", thinking: "also keep" }, { type: "text", text: "b" }], timestamp: 3 },
+    { role: "toolResult", toolCallId: "t2", toolName: "bash", content: [{ type: "text", text: "OUT2" }], timestamp: 4 },
+  ];
+  const payloads = { t1: "OUT1", t2: "OUT2" };
+  const cov = P.coverageFromPlatonic([{ seq: 0, ts: 2, kind: "checkpoint", text: "", spend: [], coveredTs: 4, keepTs: 4, gate: { allow: true, score: 1, k: 3, reasons: [] }, payloads }]);
+  const factsAll = [{ id: "F1", kind: "evidence", text: "x", refs: ["t1"], ts: 1 }, { id: "F2", kind: "evidence", text: "y", refs: ["t2"], ts: 2 }];
+  const r = P.applyPlatonicEjection(m, { tailKeepToolResults: 4, recentThinkingKeep: 2, recentOutputKeep: 1 }, new Set(), cov, factsAll);
+  check("stage-1 keeps recent thinking traces", (m[0].content.find((b) => b.type === "thinking")) && r.messages[0].content.some((b) => b.type === "thinking"));
+  // problem-solving scaffolding in golden prefix
+  const rendered = P.renderPlatonic(factsAll, P.parsePlatonicConfig({}));
+  check("<problem-solving> scaffolding in golden prefix", rendered.includes("<problem-solving>") && rendered.includes("Chunk the work"));
+  check("scaffolding includes loop-catch + memory consolidation + no-reverify",
+    /loop_break/.test(rendered) && /consolidate pinned memories/.test(rendered) && /do not re-verify/.test(rendered));
+  check("scaffolding does not break strict prefix growth", P.renderPlatonic(factsAll, P.parsePlatonicConfig({})).startsWith(P.renderPlatonic(factsAll.slice(0,1), P.parsePlatonicConfig({})).split("- F1")[0]));
 }
 
 // ---- emergency / overflow fold (a different operator from the knowledge gate) ----
@@ -299,10 +349,9 @@ const cfg = P.parsePlatonicConfig({ alignmentK: 2, minAlignment: 0.3 });
   ];
   const ml2 = P.emergencyFold(many, P.buildEmergencyFacts(many, 0), 2, 2000, 7);
   check("emergency level 2 collapses older results but keeps the freshest two", ml2.ejected === 2);
-  check("emergency handles carry recall keys, real checkpoint seq and fact refs",
-    ml2.messages[2].content[0].text.includes("recall('old1')") &&
-    ml2.messages[2].content[0].text.includes("ckpt 7") &&
-    /F[0-9a-z]+/.test(ml2.messages[2].content[0].text));
+  check("emergency handles carry one recall key (simplified out-guide)",
+    ml2.messages[2].content[0].text.includes("golden_recall('old1')") &&
+    ml2.messages[2].content[0].text.startsWith("[golden]"));
   check("emergency escalation removes strictly more bytes", l2.bytesRemoved >= l0.bytesRemoved);
   // v0.4 protected: the active user instruction is never folded, even at level 2.
   check("emergency keeps the active user instruction verbatim (not empty)",
@@ -447,12 +496,21 @@ const cfg = P.parsePlatonicConfig({ alignmentK: 2, minAlignment: 0.3 });
       check(`hook ${name} runs without throwing${err ? ` (${err.message})` : ""}`, err === null);
     }
     const lastMsg = contextResult?.messages?.at(-1);
-    check("context hook appends a tail telemetry note (not a system-prefix change)",
-      lastMsg?.role === "user" && /<context-status/.test(lastMsg?.content?.[0]?.text ?? ""));
+    check("context hook does NOT append a telemetry user-message", !(lastMsg?.content?.[0]?.text ?? "").startsWith("<context-status"));
+    // telemetry now injected as SYSTEM-role by context_with_system
+    const cws = await handlers.context_with_system?.[0]?.({ messages: contextResult?.messages ?? [] }, ctx);
+    const lastCws = cws?.messages?.at(-1);
+    check("context_with_system appends telemetry as SYSTEM role (not a user turn)",
+      lastCws?.role === "system" && /<context-status/.test(lastCws?.content ?? ""));
     check("telemetry note only names registered tools",
-      /golden_remember/.test(lastMsg?.content?.[0]?.text ?? "") &&
-      (!/golden_compact/.test(lastMsg?.content?.[0]?.text ?? "") || !!tools.golden_compact));
+      /golden_remember/.test(String(lastCws?.content ?? "")) &&
+      (!/golden_compact/.test(String(lastCws?.content ?? "")) || !!tools.golden_compact));
 
+    // quality filter: reject process-state + over-long dumps
+    const proc = await tools.golden_remember.execute("x", { text: "Task in progress: (1) quick wins DONE; next, build status-manager" }, undefined, undefined, ctx);
+    check("golden_remember rejects process-state trivia", proc.details?.ok === false);
+    const long = await tools.golden_remember.execute("x", { text: "x".repeat(900) }, undefined, undefined, ctx);
+    check("golden_remember rejects a dump longer than one dense card", long.details?.ok === false && long.details?.reason === "too-long");
     const remembered = await tools.golden_remember.execute("x", { text: "ExtensionAPI.on(event, handler) confirmed at types.d.ts:1228" }, undefined, undefined, ctx);
     check("golden_remember pins a verified durable fact",
       /golden_remember: pinned/.test(remembered.content[0].text) && !!remembered.details?.id);
@@ -487,7 +545,8 @@ const cfg = P.parsePlatonicConfig({ alignmentK: 2, minAlignment: 0.3 });
     };
     await handlers.session_start[0]({}, ctx);
     const r = await handlers.context[0]({ messages: [{ role: "user", content: [{ type: "text", text: "hi" }], timestamp: 1 }] }, ctx);
-    const note = r?.messages?.at(-1)?.content?.[0]?.text ?? "";
+    const cws = await handlers.context_with_system[0]({ messages: r?.messages ?? [] }, ctx);
+    const note = String(cws?.messages?.at(-1)?.content ?? "");
     check("stale-session telemetry names only tools the model can actually see",
       /<context-status/.test(note) && !/golden_compact/.test(note) && !/golden_remember/.test(note));
   }
@@ -640,8 +699,8 @@ const cfg = P.parsePlatonicConfig({ alignmentK: 2, minAlignment: 0.3 });
       { role: "assistant", content: [{ type: "thinking", thinking: "SECRET2" }, { type: "text", text: "final" }], timestamp: 4 },
     ];
     const result = await handlers.context[0]({ messages }, ctx);
-    check("context-full: hook returns aggressively folded messages plus a telemetry note",
-      !!result?.messages && result.messages.length === messages.length + 1);
+    check("context-full: hook returns aggressively folded messages (telemetry moved to context_with_system)",
+      !!result?.messages && result.messages.length === messages.length);
     check("context-full: empty evidence does NOT prevent compaction (and the fresh result stays visible)",
       result.messages[2].content[0].text === "EMERGENCY OUTPUT");
     check("context-full: every reasoning block stripped", result.messages.every((m) => !(m.content ?? []).some?.((b) => b?.type === "thinking")));

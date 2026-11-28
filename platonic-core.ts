@@ -54,7 +54,7 @@ export interface GoldenFact {
   text: string;
   /** Common coordinate system across views: tool ids, paths, other fact ids. */
   refs: string[];
-  source?: { toolId?: string; msgTs?: number; seq?: number; emergency?: boolean };
+  source?: { toolId?: string; msgTs?: number; seq?: number; emergency?: boolean; memory?: boolean };
   ts: number;
 }
 
@@ -79,6 +79,7 @@ export interface PlatonicConfig {
   emergencyEstimateSafety: number;
   /** Minimum gap between model-triggered golden_compact calls (ms). */
   compactCooldownMs: number;
+  /** staged retention (v0.4+). */ recentThinkingKeep: number; recentOutputKeep: number; emergencyOutputKeep: number; memoryKeep: number;
   /** v0.4 eviction planner; `off` keeps v0.3 fixed-band behavior. */
   evictionMode: EvictionMode;
   /** v0.4 θ₀ in θ(p)=θ₀(1+γp²). */
@@ -100,6 +101,7 @@ export const DEFAULT_PLATONIC_CONFIG: PlatonicConfig = {
   emergencyTailResultChars: 2000,
   emergencyEstimateSafety: 2.5,
   compactCooldownMs: 15000,
+  recentThinkingKeep: 2, recentOutputKeep: 1, emergencyOutputKeep: 2, memoryKeep: 20,
   evictionMode: "pressure",
   minLeaseValue: 0.35,
   valueGamma: 1.0,
@@ -123,6 +125,10 @@ export function parsePlatonicConfig(raw: unknown): PlatonicConfig {
     emergencyTailResultChars: Math.max(400, Math.floor(num(o.emergencyTailResultChars, DEFAULT_PLATONIC_CONFIG.emergencyTailResultChars))),
     emergencyEstimateSafety: Math.min(4, Math.max(1, num(o.emergencyEstimateSafety, DEFAULT_PLATONIC_CONFIG.emergencyEstimateSafety))),
     compactCooldownMs: Math.max(0, Math.floor(num(o.compactCooldownMs, DEFAULT_PLATONIC_CONFIG.compactCooldownMs))),
+    recentThinkingKeep: Math.max(0, Math.floor(num(o.recentThinkingKeep, DEFAULT_PLATONIC_CONFIG.recentThinkingKeep))),
+    recentOutputKeep: Math.max(0, Math.floor(num(o.recentOutputKeep, DEFAULT_PLATONIC_CONFIG.recentOutputKeep))),
+    emergencyOutputKeep: Math.max(1, Math.floor(num(o.emergencyOutputKeep, DEFAULT_PLATONIC_CONFIG.emergencyOutputKeep))),
+    memoryKeep: Math.max(1, Math.floor(num(o.memoryKeep, DEFAULT_PLATONIC_CONFIG.memoryKeep))),
     evictionMode: o.evictionMode === "off" ? "off" : "pressure",
     minLeaseValue: num(o.minLeaseValue, DEFAULT_PLATONIC_CONFIG.minLeaseValue),
     valueGamma: num(o.valueGamma, DEFAULT_PLATONIC_CONFIG.valueGamma),
@@ -598,11 +604,21 @@ export interface PlatonicEntryLike {
 }
 
 const PREAMBLE =
-  "Golden task model: durable, self-contained facts about the work, not a transcript replay. " +
-  "Each fact is a projection of the same task state; relations between facts (shared paths, tool ids, " +
-  "and tags) are what matter. A handle like '[golden] ... recall(...)' points to verbatim tool output " +
-  "still stored off-wire: use golden_recall(id) when you need the exact result. " +
-  "Act on [fact] facts; re-check anything marked [open] or [conflict]; [superseded] is no longer true.\n";
+  "Notes from earlier work. Each line is a fact, an open item, a conflict, or a superseded item, filed under WHO, WHAT, or WHEN.\n" +
+  "A \"[golden] ... golden_recall('id')\" handle is an out-guide: the full result is stored — call golden_recall('id') when you need it.\n";
+
+const PROBLEM_SOLVING =
+  "<problem-solving>\n" +
+  "Chunk the work: break the task into independently checkable steps; you do not need everything in context before starting. " +
+  "Research then produce a concrete artifact; do not re-verify facts already marked in <golden>. " +
+  "TURN-FINISHING RULE: end a turn with exactly one of (a) a user-facing answer or produced artifact, (b) a single tool call, or (c) a golden_* call. " +
+  "Name the deliverable and definition of done. Producing output beats another re-verification. " +
+  "<context-status>, <golden>, <problem-solving>, <loop_break/> and the loop-catch hook are NOT outputs and never finish a turn. " +
+  "If you are repeating without progress, produce output or emit `<loop_break/>` once; the hook reinforces it. " +
+  "If the task is not done, consolidate pinned memories: merge duplicates, drop stale/process-state, keep only durable facts.\n" +
+  "</problem-solving>";
+
+const STATIC = PREAMBLE + "\n\n" + PROBLEM_SOLVING + "\n";
 
 /** Fold the oldest facts into one dense digest fact (never lose their coordinates). */
 export function digestFacts(facts: GoldenFact[], ts: number): GoldenFact {
@@ -632,12 +648,17 @@ export function renderPlatonic(facts: GoldenFact[], cfg: PlatonicConfig): string
   // into one pointer line instead; the full bodies stay in the off-wire payload index.
   const durable = facts.filter((f) => f.source?.emergency !== true);
   const raw = facts.filter((f) => f.source?.emergency === true);
-  const lines = durable.map((f) => `- ${f.id} [${factLabel(f)}] ${f.text.slice(0, cfg.maxFactLineChars)}${f.refs.length ? ` (refs: ${f.refs.slice(0, 6).join(", ")})` : ""}`);
+  // Memory rotation: render at most `memoryKeep` explicitly-pinned memories (source.memory);
+  // older ones rotate out of the render (archived, never deleted). Consolidate if not done.
+  const memKeep = (cfg as { memoryKeep?: number }).memoryKeep ?? 20;
+  const memoryLines = durable.filter((f) => f.source?.memory === true).slice(-memKeep);
+  const ordered = [...durable.filter((f) => f.source?.memory !== true), ...memoryLines];
+  const lines = ordered.map((f) => `- ${f.id} [${factLabel(f)}] ${f.text.slice(0, cfg.maxFactLineChars)}${f.refs.length ? ` (refs: ${f.refs.slice(0, 6).join(", ")})` : ""}`);
   if (raw.length) lines.push(`- [golden] ${raw.length} raw tool output(s) captured off-wire; use golden_recall('<id>') for the exact body`);
-  if (lines.length <= cfg.maxFactLines) return `${PREAMBLE}${lines.join("\n")}`;
+  if (lines.length <= cfg.maxFactLines) return `${STATIC}${lines.join("\n")}`;
   const drop = lines.length - cfg.maxFactLines + 1;
   const folded = digestFacts(facts.slice(0, drop), facts[drop - 1]?.ts ?? Date.now());
-  return `${PREAMBLE}${lines.slice(drop).join("\n")}\n- ${folded.id} [${factLabel(folded)}] ${folded.text} (refs: ${folded.refs.slice(0, 6).join(", ")})`;
+  return `${STATIC}${lines.slice(drop).join("\n")}\n- ${folded.id} [${factLabel(folded)}] ${folded.text} (refs: ${folded.refs.slice(0, 6).join(", ")})`;
 }
 
 /** All facts in store order, oldest first. */
@@ -705,9 +726,9 @@ function verbatimBytes(m: AnyMessage): number {
 
 /** Handle with a resolvable referent: the tool id and the fact that consumed it. */
 export function formatRecallHandle(toolName: string, toolId: string, facts: GoldenFact[], seq: number, bytes: number): string {
-  const fact = facts.find((f) => f.refs.includes(toolId) || f.source?.toolId === toolId);
-  const ref = fact ? fact.id : "unlinked";
-  return `[golden] ${toolName} #${toolId.slice(0, 8)} → ${ref} (ckpt ${seq}, ${bytes}B); recall('${toolId.slice(0, 8)}')`;
+  // FR-7 simplified out-guide: one key. Metadata (fact id, ckpt, bytes) stays in the audit line.
+  void facts; void seq; void bytes;
+  return `[golden] ${toolName} #${toolId.slice(0, 8)} ejected; golden_recall('${toolId.slice(0, 8)}')`;
 }
 
 /**
@@ -723,11 +744,15 @@ export function applyPlatonicEjection(
   facts: GoldenFact[],
   opts?: { only?: Set<string>; maxEvict?: number },
 ): PEjectionResult {
-  const tailKeep = cfg.tailKeepToolResults ?? 4;
+  const tailKeep = (cfg as { tailKeepToolResults?: number }).tailKeepToolResults ?? 4;
+  // stage-1 output retention: `recentOutputKeep` (e.g. O=1) overrides; falls back to tailKeep.
+  const recentOutputKeep = (cfg as { recentOutputKeep?: number }).recentOutputKeep ?? tailKeep;
+  const recentThinkingKeep = (cfg as { recentThinkingKeep?: number }).recentThinkingKeep ?? 2;   // stage-1 (T=2)
+  const effectiveTailKeep = recentOutputKeep;
   const toolIdx: number[] = [];
   for (let i = 0; i < messages.length; i++) if (messages[i].role === "toolResult") toolIdx.push(i);
   const protectedIds = new Set<string>();
-  for (let i = Math.max(0, toolIdx.length - tailKeep); i < toolIdx.length; i++) {
+  for (let i = Math.max(0, toolIdx.length - effectiveTailKeep); i < toolIdx.length; i++) {
     const id = (messages[toolIdx[i]] as AnyMessage & { toolCallId?: string }).toolCallId;
     if (id) protectedIds.add(id);
   }
@@ -736,9 +761,14 @@ export function applyPlatonicEjection(
     const ts = typeof m.timestamp === "number" ? m.timestamp : 0;
     return coverage.bands.find((b) => ts > b.fromTs && ts <= b.throughTs);
   };
+  // stage-1 retention: never strip thinking from the most recent N assistant turns
+  const asstIdx: number[] = [];
+  for (let i = 0; i < messages.length; i++) if (messages[i].role === "assistant") asstIdx.push(i);
+  const protectedThinkingIdx = new Set<number>();
+  for (let i = Math.max(0, asstIdx.length - recentThinkingKeep); i < asstIdx.length; i++) protectedThinkingIdx.add(asstIdx[i]);
 
   let ejected = 0, reasoningStripped = 0, factRefs = 0, bytesRemoved = 0, changed = false;
-  const out = messages.map((m) => {
+  const out = messages.map((m, i) => {
     const band = bandFor(m);
 
     if (m.role === "toolResult") {
@@ -764,7 +794,7 @@ export function applyPlatonicEjection(
       return { ...m, content: [{ type: "text", text: handle }, ...imgs] } as AnyMessage;
     }
 
-    if (m.role === "assistant" && band?.allow === true) {
+    if (m.role === "assistant" && band?.allow === true && !protectedThinkingIdx.has(i)) {
       const arr = Array.isArray(m.content) ? m.content : [];
       const kept = arr.filter((b) => !b || !(["thinking", "reasoning", "redacted_thinking"].includes(String((b as { type?: string }).type))));
       if (kept.length !== arr.length) {
@@ -840,13 +870,34 @@ export function contextStatusText(s: ContextStatusInput): string {
         : `HIGH: context is filling — ${pin}; compaction is automatic.`
       : `OK: continue, and ${pin} instead of re-reading them.`;
   return [
-    "<context-status harness-note='not from the user; do not reply to it directly'>",
+    "<context-status harness='telemetry, not a user message and not a turn; it needs no reply; finish the turn on the real task' role='note'>",
     `window=${s.window || "?"} measured=${used} wire≈${s.wireTokens}${s.window ? ` (${pct}%)` : ""} budget≈${s.budgetTokens}`,
     `last=${s.lastSeq !== undefined ? `[${s.lastSeq}] ${s.lastKind ?? "entry"}` : "none"} off-wire=${s.payloads}`,
     `emergency-fold=${s.emergencyActive ? "active" : "idle"}`,
     advise,
     "</context-status>",
   ].join("\n");
+}
+
+/**
+ * Trailing no-output streak (v4 hook): consecutive trailing assistant turns with no
+ * write/edit and no plain-text answer. NOT counting a turn that itself emitted
+ * `<loop_break/>`. Resets after any output or user turn.
+ */
+export function noOutputStreak(messages: AnyMessage[]): number {
+  const assist: AnyMessage[] = messages.filter((m) => m.role === "assistant");
+  let n = 0;
+  for (let i = assist.length - 1; i >= 0; i--) {
+    const arr = Array.isArray(assist[i].content) ? assist[i].content : [];
+    const texts = (arr as { type?: string; text?: string }[]).filter((b) => b?.type === "text" && typeof b?.text === "string").map((b) => b.text as string).join("");
+    const names = (arr as { type?: string; name?: string }[]).filter((b) => b?.type === "toolCall").map((b) => b?.name ?? "");
+    const madeOutput = names.includes("write") || names.includes("edit") || names.includes("golden_remember"); // a progress/pin turn isn't no-output
+    const hasAnswer = texts.trim() !== "" && names.length === 0;
+    const emittedBreak = texts.includes("<loop_break/>");
+    if (madeOutput || hasAnswer || emittedBreak) break;
+    n += 1;
+  }
+  return n;
 }
 
 // ---------------------------------------------------------------------------
@@ -1062,6 +1113,7 @@ export function emergencyFold(
   levelIndex = 0,
   maxTailResultChars = 2000,
   seq = 0,
+  emergencyOutputKeep = 2,
 ): EmergencyResult {
   const level = EMERGENCY_LEVELS[Math.min(Math.max(0, levelIndex), EMERGENCY_LEVELS.length - 1)];
   const payloads: Record<string, string> = {};
@@ -1082,8 +1134,9 @@ export function emergencyFold(
   // The model must always see its OWN freshest tool results — even at the most
   // aggressive level. Folding them is what made the agent blind and sent it into a
   // re-verification spiral. Only oversized bodies are clipped, never replaced wholesale.
+  // Emergency OVERRIDES stage-1 retention; it has its own O_em (default 2).
   const alwaysProtected = new Set<string>();
-  for (let i = Math.max(0, toolIdx.length - 2); i < toolIdx.length; i++) {
+  for (let i = Math.max(0, toolIdx.length - emergencyOutputKeep); i < toolIdx.length; i++) {
     const id = (messages[toolIdx[i]] as AnyMessage & { toolCallId?: string }).toolCallId;
     if (id) alwaysProtected.add(id);
   }
@@ -1093,6 +1146,15 @@ export function emergencyFold(
   // folded, even at the most aggressive level — folding it makes the user's message empty.
   let activeInstruction = -1;
   for (let i = messages.length - 1; i >= 0; i--) { if (messages[i].role === "user") { activeInstruction = i; break; } }
+  // The assistant message immediately before the active instruction holds what the user's
+  // short reply (e.g. "yes") answers — conserve it verbatim (non-thinking), too. Otherwise a
+  // folded question + a bare "yes" leaves the model guessing. Same for system boundaries.
+  let assistantBeforeActive = -1;
+  if (activeInstruction >= 0) {
+    for (let i = activeInstruction - 1; i >= 0; i--) { if (messages[i].role === "assistant") { assistantBeforeActive = i; break; } }
+  }
+  // Original v0.2 invariant: USER messages are conserved; only their ordering with system
+  // messages shifts. Emergency strips reasoning + collapses tool output, never user text.
 
   const isReasoning = (b: unknown): boolean => {
     const t = (b as { type?: string } | null)?.type;
@@ -1135,7 +1197,12 @@ export function emergencyFold(
         changed = true;
       }
       let blocks = keptReasoning;
-      if (!protectedIdx.has(i) && keptReasoning.some((b) => (b as { type?: string })?.type === "text")) {
+      // Conserve USER messages and non-thinking USER-FACING assistant text; only strip
+      // reasoning + collapse tool output. Fold assistant text ONLY outside every protected
+      // slot AND not the turn answering the active instruction. (Regression fix.)
+      const isActive = i === activeInstruction;
+      const isAnswer = i === assistantBeforeActive;
+      if (m.role === "assistant" && !protectedIdx.has(i) && !isAnswer && !isActive && keptReasoning.some((b) => (b as { type?: string })?.type === "text")) {
         blocks = keptReasoning.filter((b) => (b as { type?: string })?.type !== "text");
         blocks = [{ type: "text", text: `[golden] ${m.role} text folded (emergency)` }, ...blocks];
         bytesRemoved += verbatimBytes(m);

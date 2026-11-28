@@ -49,7 +49,9 @@ import {
   compactionGate,
   contextStatusText,
   planEviction,
+  noOutputStreak,
   coverageFromPlatonic,
+  digestFacts,
   EMERGENCY_LEVELS,
   emergencyFold,
   extractTranscriptFacts,
@@ -63,6 +65,11 @@ import {
   type GoldenFact,
   type PlatonicConfig,
 } from "./platonic-core.ts";
+
+function msgText(m: AnyMessage): string {
+  const arr = Array.isArray(m.content) ? m.content : [];
+  return (arr as { type?: string; text?: string }[]).filter((b) => b?.type === "text" && typeof b?.text === "string").map((b) => b.text as string).join("");
+}
 
 const GOLDEN_SECTION_NAME = "golden";
 
@@ -89,6 +96,7 @@ interface State {
   lastCkptStatus?: string;
   lastGate?: GateResult;
   lastCompactAt?: number;
+  lastStatus?: string;
   kvAnchor?: KvAnchor;
   contextEstimateFactor: number;
   contextEstimateModelKey?: string;
@@ -207,18 +215,20 @@ function report(ctx: ExtensionCommandContext, title: string, body: string): void
 
 /** Evidence prompt grounded in §3/§5 of the paper: dense, absolute, relation-preserving. */
 const PLATONIC_EVIDENCE_SYSTEM =
-  "You write the durable task model for a coding agent that will re-read it cold with no access " +
-  "to this conversation. Convert the evidence below into DENSE, SELF-CONTAINED facts. " +
-  "Every line must start with exactly one tag: [fact] (durable decision/path/verified result), " +
-  "[open] (unverified or unresolved — needs evidence later), [conflict] (contradiction or failed " +
-  "attempt), or [superseded] (no longer true). " +
-  "State everything absolutely: name files, commands, values, and tool ids; never write 'the user " +
-  "above', 'this turn', 'the plan', or 'as discussed'. " +
-  "For every tool output that mattered, write at least one line naming the tool and its short id " +
-  "(e.g. 'bash #a1b2c3d4: make -j8 passed with 20 warnings'). " +
-  "Prefer several short dense lines over one long one. Preserve relations: which evidence supports " +
-  "which decision, and what remains open. Never narrate the process. " +
-  "Reply with tagged lines only — no preamble, no headings.";
+  // FR-7 short card-index contract (SPEC-v0.4 §5.2).
+  "You are filing index cards about completed work.\n\n" +
+  "Three drawers (for context; you do not emit them):\n" +
+  "- WHO: people, agents, named entities, actors (with their files/tools/ids in refs)\n" +
+  "- WHAT: decisions, results, claims\n" +
+  "- WHEN: dates, deadlines, event order\n\n" +
+  "Four stamps:\n" +
+  "- fact: observed and verified\n" +
+  "- open: unresolved or unverified\n" +
+  "- conflict: two results disagree\n" +
+  "- superseded: was true, now replaced — say by what\n\n" +
+  "Write one card per tool result, exactly:\n" +
+  "  [stamp] tool #id: one short line\n\n" +
+  "If you set a card aside, still name its #id so an out-guide can find it.";
 
 export default function platonicContextExtension(pi: ExtensionAPI): void {
   const loaded = loadConfig();
@@ -235,6 +245,12 @@ export default function platonicContextExtension(pi: ExtensionAPI): void {
   };
 
   const facts = (): GoldenFact[] => factsFromEntries(state.entries);
+  /** merge golden cfg + staged-retention pcfg keys for applyPlatonicEjection. */
+  const ejectionCfg = () => ({
+    ...state.cfg,
+    recentOutputKeep: state.pcfg.recentOutputKeep,
+    recentThinkingKeep: state.pcfg.recentThinkingKeep,
+  });
   const coverage = () => coverageFromPlatonic(state.entries);
   const spent = (): Set<string> => collectSpentIds(state.entries as GoldenEntry[]);
 
@@ -444,7 +460,7 @@ export default function platonicContextExtension(pi: ExtensionAPI): void {
     }
 
     let cov = coverage();
-    let res = applyPlatonicEjection(messages, state.cfg, spent(), cov, facts());
+    let res = applyPlatonicEjection(messages, ejectionCfg(), spent(), cov, facts());
     const estimate = estimateContextSize(system, toLlmMessages(res.messages), state.kvAnchor, toolBytes);
     const preflight = applyContextEstimateCorrection(estimate, state.kvAnchor?.tokens ?? 0, state.contextEstimateFactor);
     const window = ctx.model?.contextWindow ?? 0;
@@ -501,7 +517,7 @@ export default function platonicContextExtension(pi: ExtensionAPI): void {
     // emergency. Compute Q; restrict tool-result eviction to planner-approved ids.
     let eviction: unknown;
     if (!emergencyFolded && state.pcfg.evictionMode === "pressure" && window > 0) {
-      const pressureRes = applyPlatonicEjection(messages, state.cfg, spent(), cov, facts());
+      const pressureRes = applyPlatonicEjection(messages, ejectionCfg(), spent(), cov, facts());
       const usedTokens = Math.round((estimateContextChars(system, toLlmMessages(pressureRes.messages)) + toolBytes) / 4);
       const fset = facts();
       const protectedTail = Math.max(0, state.cfg.tailKeepToolResults ?? 4);
@@ -524,7 +540,19 @@ export default function platonicContextExtension(pi: ExtensionAPI): void {
       eviction = { pressure: plan.pressure, quotaTokens: plan.quotaTokens, applied: plan.applied, evicted: plan.evicted.length, needsGuideCard: plan.needsGuideCard };
       if (plan.applied && plan.evicted.length) {
         const only = new Set(plan.evicted.map((e) => e.id));
-        res = applyPlatonicEjection(messages, state.cfg, spent(), cov, facts(), { only });
+        res = applyPlatonicEjection(messages, ejectionCfg(), spent(), cov, facts(), { only });
+      }
+      // FR-8 guide-card action: can't meet Q otherwise → fold a low-value certified cluster
+      // into one guide card (digestFacts, code-made, no model call; all refs kept recallable).
+      if (plan.needsGuideCard && !plan.applied) {
+        const cluster = fset.filter((f) => f.source?.emergency !== true).slice(0, 24);
+        if (cluster.length >= 2) {
+          const guide = digestFacts(cluster, Date.now());
+          await commitEntry({
+            seq: state.seq++, ts: Date.now(), kind: "record", text: guide.text, spend: [],
+            facts: [guide], gate: { allow: true, score: 1, k: state.pcfg.alignmentK, reasons: ["guide card"] },
+          });
+        }
       }
     }
 
@@ -554,12 +582,35 @@ export default function platonicContextExtension(pi: ExtensionAPI): void {
       compactTool: availableTool("golden_compact"),
       rememberTool: availableTool("golden_remember"),
     });
-    const statusMessage: AnyMessage = {
-      role: "user", content: [{ type: "text", text: status }], timestamp: Date.now(),
-    };
+    // Telemetry is NOT a user turn. Stash it; a model-agnostic `context_with_system`
+    // hook injects it as a SYSTEM-role note appended last (pi preserves the leading
+    // system message). Keeps golden prefix byte-stable + doesn't look like user intent.
+    state.lastStatus = status;
     // A clipped tail result counts as a change too: otherwise pi discards the fold and
     // sends the original 51k-char body (the exact 75k-token failure).
-    return { messages: [...res.messages, statusMessage] as never };
+    return { messages: res.messages as never };
+  });
+
+  pi.on("context_with_system", (event, _ctx) => {
+    if (!state.cfg.enabled) return;
+    const inMsgs = (event as { messages?: AnyMessage[] }).messages ?? [];
+    const out: AnyMessage[] = [...inMsgs];
+    // Pi-side, model-agnostic no-progress loop-catch (not a chat-template hook).
+    const streak = noOutputStreak(inMsgs);
+    const breakRequested = inMsgs.some((m) => m.role === "assistant" && msgText(m).includes("<loop_break/>"));
+    const LOOP_LIMIT = 5;
+    if (streak >= LOOP_LIMIT || breakRequested) {
+      out.push({
+        role: "system",
+        content: "<loop-catch>Turn-finishing hook: " +
+          (breakRequested ? "you emitted <loop_break/>; " : "no output (no write/edit/answer/golden_* progress) for " + streak + " turns; ") +
+          "STOP re-verifying. Finish the turn with one output (answer / tool call / golden_*). Do not repeat. " +
+          "This hook never counts as output.</loop-catch>",
+        timestamp: Date.now(),
+      });
+    }
+    if (state.lastStatus) out.push({ role: "system", content: state.lastStatus, timestamp: Date.now() });
+    return { messages: out as never };
   });
 
   pi.on("agent_settled", (_e, ctx) => {
@@ -684,16 +735,36 @@ export default function platonicContextExtension(pi: ExtensionAPI): void {
       const kind = String(params.kind ?? "fact");
       const text = String(params.text ?? "").trim();
       if (!text) return { content: [{ type: "text", text: "golden_remember: empty fact rejected." }], details: { ok: false } } as never;
+      // Quality filter: pin DURABLE, self-contained facts — not ephemeral task/process state
+      // or trivia-length dumps. A process note ("TASK in progress... DONE...") isn't a fact.
+      const PROCESS_RE = /\b(in progress|done\b|todo|to do|pending|next step|will |going to|i'll|let me|waiting|remaining)\b/i;
+      if (PROCESS_RE.test(text)) {
+        return { content: [{ type: "text", text: "golden_remember rejected: that's process status, not a durable fact. Pin a stable claim (path, signature, verified result)." }], details: { ok: false, reason: "process-state" } } as never;
+      }
+      if (text.length > 800) {
+        return { content: [{ type: "text", text: `golden_remember rejected: ${text.length} chars is a dump, not one dense card (~≤800). Summarise it.` }], details: { ok: false, reason: "too-long" } } as never;
+      }
       const parsed = parseSummaryFacts(`[${kind}] ${text}`, Date.now());
       if (!parsed.ok) {
         return { content: [{ type: "text", text: `golden_remember rejected: ${parsed.reason ?? "invalid fact"}` }], details: { ok: false } } as never;
       }
       const entry: PEntry = {
         seq: state.seq++, ts: Date.now(), kind: "record", text, spend: [],
-        facts: parsed.facts,
+        facts: parsed.facts.map((f) => ({ ...f, source: { ...(f.source ?? {}), memory: true } })), // tag explicit memory for rotation
         gate: { allow: true, score: 1, k: state.pcfg.alignmentK, reasons: [] },
       };
       await commitEntry(entry);
+      // Memory log rotation: when pinned memories exceed memoryKeep, archive the oldest
+      // to golden.rotated.jsonl (append-only, never deleted) and drop it from the render.
+      try {
+        const store = currentStorePath();
+        const rotated = join(dirname(store), "golden.rotated.jsonl");
+        const memories = state.entries.filter((e) => e.kind === "record");
+        if (memories.length > state.pcfg.memoryKeep) {
+          const overflow = memories.slice(0, memories.length - state.pcfg.memoryKeep);
+          for (const e of overflow) appendFileSync(rotated, `${JSON.stringify(e)}\n`, "utf8");
+        }
+      } catch { /* rotation is best-effort */ }
       return {
         content: [{ type: "text", text: `golden_remember: pinned [${entry.seq}] ${parsed.facts[0]?.id} — ${text.slice(0, 200)}` }],
         details: { ok: true, seq: entry.seq, id: parsed.facts[0]?.id },
@@ -751,7 +822,15 @@ export default function platonicContextExtension(pi: ExtensionAPI): void {
       } else {
         entry = await commitCheckpoint(ctx as EvidenceContext, messages, true, "knowledge");
         const g = state.lastGate;
-        if (!entry && g && !g.allow) note = `gate blocked (${g.reasons.join("; ").slice(0, 180)}) — nothing was purged; use mode=emergency at a full window`;
+        if (!entry) {
+          // Knowledge can't commit (e.g. empty model summary on a small local model).
+          // Don't make the model retry in a loop: fall through to the emergency operator.
+          const ef = emergencyFold(messages, [...facts(), ...buildEmergencyFacts(messages, now)], EMERGENCY_LEVELS.length - 1, state.pcfg.emergencyTailResultChars, state.seq);
+          const known = payloadsFromEntries(state.entries);
+          const fresh = Object.fromEntries(Object.entries(ef.payloads).filter(([k]) => !known[k]));
+          entry = await commitCheckpoint(ctx as EvidenceContext, messages, true, "emergency", fresh);
+          note = `knowledge gate blocked${g ? ` (${g.reasons.join("; ").slice(0, 140)})` : ""}; fell through to emergency`;
+        }
       }
       if (!entry) {
         return {
@@ -810,7 +889,7 @@ export default function platonicContextExtension(pi: ExtensionAPI): void {
       const entries = ctx.sessionManager.getBranch()
         .filter((e): e is Extract<SessionEntry, { type: "message" }> => e.type === "message")
         .map((e) => e.message as never);
-      const res = applyPlatonicEjection(entries, state.cfg, spent(), coverage(), facts());
+      const res = applyPlatonicEjection(entries, ejectionCfg(), spent(), coverage(), facts());
       report(ctx, "golden-eject",
         `would eject ${res.ejected} tool result(s), strip ${res.reasoningStripped} reasoning block(s), ` +
         `~${res.bytesRemoved}B removed, ${res.factRefs} handle(s) with resolvable fact refs`);
