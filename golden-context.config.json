@@ -1,6 +1,5 @@
 {
   "enabled": true,
-
   "autoCheckpoint": true,
   "contextFullPct": 80,
   "contextOutputReserveTokens": 8192,
@@ -12,7 +11,6 @@
   "callLineMaxChars": 160,
   "hollowCoveredText": true,
   "prefillAfterCheckpoint": true,
-
   "tailKeepToolResults": 4,
   "autoEjectOldToolResults": false,
   "minResultBytesToEject": 2048,
@@ -21,7 +19,6 @@
   "scope": "session",
   "goldenStoreRel": "golden-context/golden.jsonl",
   "handleTemplate": "[golden] {toolName} #{id} ejected ({bytes}B) — consumed into later work",
-
   "platonic": {
     "alignmentK": 3,
     "minAlignment": 0.5,
@@ -31,6 +28,11 @@
     "emergencyBudgetPct": 50,
     "emergencyTailResultChars": 2000,
     "emergencyEstimateSafety": 2.5,
-    "compactCooldownMs": 15000
+    "compactCooldownMs": 15000,
+    "evictionMode": "pressure",
+    "minLeaseValue": 0.35,
+    "valueGamma": 1.0,
+    "idleOccupancyTarget": 0.7,
+    "minAlignmentMargin": 0.15
   }
 }

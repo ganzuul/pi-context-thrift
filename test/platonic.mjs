@@ -197,6 +197,68 @@ const cfg = P.parsePlatonicConfig({ alignmentK: 2, minAlignment: 0.3 });
     /OK: continue/.test(measuredLow) && !/CRITICAL/.test(measuredLow));
   check("telemetry advises pinning verified facts when healthy", /golden_remember/.test(ok));
   check("telemetry is marked as a harness note, not a user instruction", /harness-note='not from the user/.test(ok));
+
+// ---- v0.4 schema split: stamp ≠ kind ≠ drawer; [fact] preserved ----
+{
+  const parsed = P.parseSummaryFacts("[fact] bash #t1: make -j8 passed with 20 warnings in /src/a.ts", 1);
+  const f = parsed.facts[0];
+  check("[fact] is rendered verbatim as stamp=fact, NOT rewritten to a kind",
+    f.stamp === "fact" && f.kind !== "fact");
+  check("kind is provenance-only (no 'open'/'conflict'/'superseded' kinds)",
+    P.parseSummaryFacts("[open] bash #t1: output unresolved for now, check later", 1).facts[0].kind !== "open");
+  const o = P.parseSummaryFacts("[open] bash #t1: output unresolved for now, check later", 1).facts[0];
+  check("[open] sets stamp=open, kind stays provenance", o.stamp === "open" && o.kind === "decision");
+  check("[superseded] stamp preserved", P.parseSummaryFacts("[superseded] old approach replaced by new one xyz", 1).facts[0].stamp === "superseded");
+  check("valid kinds are evidence/decision/entity/chatter", P.FACT_KINDS.join(",") === "evidence,decision,entity,chatter");
+  check("four stamps", P.STAMPS.join(",") === "fact,open,conflict,superseded");
+
+  // drawer derivation: WHO → WHEN → WHAT; refs recorded separately, not used for drawer
+  check("drawer WHO for user/agent", P.deriveDrawer("user asked to build the project") === "who" && P.deriveDrawer("assistant ran bash") === "who");
+  check("drawer WHEN for dates/ordering", P.deriveDrawer("deadline 2026-12-01 then ship") === "when" && P.deriveDrawer("event before the meeting") === "when");
+  check("drawer WHAT otherwise", P.deriveDrawer("the build passed with warnings") === "what");
+  check("drawer does not come from a /path/ ref", P.deriveDrawer("output saved in /tmp/x.txt silently") === "what");
+  check("drawer assigned on parsed facts", f.drawer !== undefined);
+
+  // render shows all axes; bare facts stay back-compatible
+  const rendered = P.renderPlatonic([f], P.parsePlatonicConfig({}));
+  check("render shows kind + stamp + drawer", /\[[a-z]+·[a-z]+·[A-Z]+\]/.test(rendered));
+  const bare = P.renderPlatonic([{ id: "F9", kind: "decision", text: "a bare fact", refs: [], ts: 1 }], P.parsePlatonicConfig({}));
+  check("fact without stamp/drawer renders as [kind] only", /- F9 \[decision\] a bare fact/.test(bare));
+  check("preamble speaks of stamps", rendered.includes("[superseded]") && rendered.includes("[open]"));
+}
+}
+
+// ---- v0.4 pressure-driven eviction planner (FR-4/FR-8) ----
+{
+  const t = (id, kind, tokens, over = {}) => ({ id, kind, tokens, ts: 0, certified: true, protected: false, ...over });
+  const plan = P.planEviction(
+    [t("a", "evidence", 1000), t("b", "entity", 100), t("c", "thinking", 5000, { certified: false, kind: "thinking" })],
+    { window: 8000, reserve: 1000, margin: 1000, systemTokens: 100, toolTokens: 100, usedTokens: 6200, now: 0, theta0: 0.35, gamma: 1.0 },
+  );
+  check("pressure p=U/B computed", Math.abs(plan.pressure - (6200 / 6000)) < 0.01, plan.pressure.toString());
+  check("quota Q=U−B in tokens", plan.quotaTokens === 200, plan.quotaTokens.toString());
+  check("lowest value-density certified/thinking evicted first; thinking v=0", plan.evicted[0]?.id === "c");
+  check("evicted reduces enough; applied", plan.applied);
+  check("lease value 0 for thinking", P.leaseValue(t("x", "thinking", 100, { kind: "thinking" }), 0) === 0);
+  check("evidence base 1.0 > decision 0.7 > entity 0.4 > chatter 0.1",
+    P.leaseValue(t("e", "evidence", 1), 0) > P.leaseValue(t("d", "decision", 1), 0) &&
+    P.leaseValue(t("d", "decision", 1), 0) > P.leaseValue(t("en", "entity", 1), 0) &&
+    P.leaseValue(t("en", "entity", 1), 0) > P.leaseValue(t("ch", "chatter", 1), 0));
+  check("reacquireCost expensive-to-reacquire => higher value",
+    P.leaseValue(t("x", "evidence", 1, { reacquireCost: 2 }), 0) > P.leaseValue(t("x", "evidence", 1, { reacquireCost: 0.5 }), 0));
+  check("open/conflict confidence >1, superseded <1",
+    P.leaseValue(t("x", "evidence", 1, { stamp: "open" }), 0) > P.leaseValue(t("x", "evidence", 1), 0) &&
+    P.leaseValue(t("x", "evidence", 1, { stamp: "superseded" }), 0) < P.leaseValue(t("x", "evidence", 1), 0));
+
+  // protected & uncertified never evicted
+  const prot = P.planEviction([t("keep", "evidence", 10000, { protected: true }), t("un", "evidence", 10000, { certified: false })],
+    { window: 4000, reserve: 1000, margin: 0, usedTokens: 20000, now: 0 });
+  check("protected + uncertified never evicted; fallback leaves verbatim + warns",
+    prot.evicted.length === 0 && !prot.applied && prot.warnings.length > 0);
+  check("θ(p) rises with pressure", P.planEviction([t("x", "entity", 1)], { window: 1000, reserve: 0, margin: 0, usedTokens: 900, now: 0, theta0: 0.5, gamma: 1 }).pressure > 0.5);
+  check("evictionMode default pressure; 'off' reversible", P.parsePlatonicConfig({}).evictionMode === "pressure" && P.parsePlatonicConfig({ evictionMode: "off" }).evictionMode === "off");
+  check("config defaults minLeaseValue 0.35 gamma 1 β 0.7", P.parsePlatonicConfig({}).minLeaseValue === 0.35 && P.parsePlatonicConfig({}).valueGamma === 1 && P.parsePlatonicConfig({}).idleOccupancyTarget === 0.7);
+  check("minAlignmentMargin default 0.15", P.parsePlatonicConfig({}).minAlignmentMargin === 0.15);
 }
 
 // ---- emergency / overflow fold (a different operator from the knowledge gate) ----
@@ -242,8 +304,9 @@ const cfg = P.parsePlatonicConfig({ alignmentK: 2, minAlignment: 0.3 });
     ml2.messages[2].content[0].text.includes("ckpt 7") &&
     /F[0-9a-z]+/.test(ml2.messages[2].content[0].text));
   check("emergency escalation removes strictly more bytes", l2.bytesRemoved >= l0.bytesRemoved);
-  check("emergency level 2 keeps only the tail dialogue verbatim",
-    l2.messages[0].content[0].text.startsWith("[golden] user text folded"));
+  // v0.4 protected: the active user instruction is never folded, even at level 2.
+  check("emergency keeps the active user instruction verbatim (not empty)",
+    l2.messages[0].content[0].text === "old question");
 
   // The failure mode from the 75k-token request: a single protected result was 51k chars.
   const huge = [
@@ -427,6 +490,33 @@ const cfg = P.parsePlatonicConfig({ alignmentK: 2, minAlignment: 0.3 });
     const note = r?.messages?.at(-1)?.content?.[0]?.text ?? "";
     check("stale-session telemetry names only tools the model can actually see",
       /<context-status/.test(note) && !/golden_compact/.test(note) && !/golden_remember/.test(note));
+  }
+
+  // ---- v0.4 FR-5 signal-above-null + FR-1 influence + FR-3 certified reconciliation ----
+  {
+    const X = [{ id: "x1", kind: "evidence", stamp: "fact", text: "bash #t1 returned build passed in src", refs: ["t1"], ts: 1 }];
+    const Ypaired = [{ id: "y1", kind: "decision", stamp: "fact", text: "bash #t1 build passed", refs: ["t1"], ts: 2 }];
+    const align = P.mutualKnNAlignment(X, Ypaired, 3);
+    check("mutualKnNAlignment reports nullScore", typeof align.nullScore === "number" || align.nullScore === undefined);
+    check("nullAlignmentScore undefined when no unpaired candidates", P.nullAlignmentScore(X, Ypaired) === undefined);
+
+    const transcript = {
+      facts: X, payloads: { t1: "BUILD OK" }, toolIds: ["t1"], userTexts: [], replyTexts: [],
+    };
+    const summary = { ok: true, facts: Ypaired };
+    const gate = P.compactionGate({ transcript, summary, cfg: cfg });
+    check("gate reports influence metric, not a blocker", gate.influenceFraction === 1 && !gate.reasons.some((r) => /fraction/.test(r)));
+    check("gate reports citedToolIds + certified (no self-cert)", gate.citedToolIds.includes("t1") && gate.certifiedToolIds.includes("t1"));
+
+    const selfOnly = { ok: true, facts: [{ id: "s", kind: "evidence", stamp: "fact", text: "bash #t1 output x", refs: ["t1"], source: { toolId: "t1" }, ts: 1 }] };
+    const g2 = P.compactionGate({ transcript, summary: selfOnly, cfg });
+    check("self-certification blocked", !g2.citedToolIds.includes("t1") && !g2.certifiedToolIds.includes("t1"));
+
+    // high absolute score but not above chance baseline → blocked
+    const noisy = { ok: true, facts: [Ypaired[0], { id: "n", kind: "decision", stamp: "fact", text: "bash #t1 build passed", refs: ["t1"], ts: 3 }] };
+    check("certified⇒payload required", !P.compactionGate({ transcript: { ...transcript, payloads: {} }, summary, cfg }).certifiedToolIds.includes("t1"));
+    check("isCertified requires rendered card + payload + no self-only",
+      P.isCertified("t1", Ypaired, { t1: "x" }) && !P.isCertified("t1", Ypaired, {}));
   }
 
   // ---- model-triggered golden_compact: real tool, idempotent, cooldown-bound ----

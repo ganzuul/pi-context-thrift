@@ -1,0 +1,183 @@
+{
+  "generatedAt": "1970-01-01T00:00:00Z",
+  "note": "Level A: transport invariant, not answer correctness.",
+  "fixtures": 1,
+  "budgets": [
+    256,
+    512,
+    1024,
+    2048
+  ],
+  "arms": [
+    "no-compaction",
+    "legacy",
+    "platonic",
+    "platonic+eviction"
+  ],
+  "rows": [
+    {
+      "fixture": "synthetic",
+      "arm": "no-compaction",
+      "budgetTokens": 256,
+      "retention": 1,
+      "recovered": 2,
+      "needed": 2,
+      "renderedChars": 286,
+      "lastUser": "build and check types"
+    },
+    {
+      "fixture": "synthetic",
+      "arm": "no-compaction",
+      "budgetTokens": 512,
+      "retention": 1,
+      "recovered": 2,
+      "needed": 2,
+      "renderedChars": 286,
+      "lastUser": "build and check types"
+    },
+    {
+      "fixture": "synthetic",
+      "arm": "no-compaction",
+      "budgetTokens": 1024,
+      "retention": 1,
+      "recovered": 2,
+      "needed": 2,
+      "renderedChars": 286,
+      "lastUser": "build and check types"
+    },
+    {
+      "fixture": "synthetic",
+      "arm": "no-compaction",
+      "budgetTokens": 2048,
+      "retention": 1,
+      "recovered": 2,
+      "needed": 2,
+      "renderedChars": 286,
+      "lastUser": "build and check types"
+    },
+    {
+      "fixture": "synthetic",
+      "arm": "legacy",
+      "budgetTokens": 256,
+      "retention": 0,
+      "recovered": 0,
+      "needed": 2,
+      "renderedChars": 189,
+      "lastUser": "build and check types"
+    },
+    {
+      "fixture": "synthetic",
+      "arm": "legacy",
+      "budgetTokens": 512,
+      "retention": 0,
+      "recovered": 0,
+      "needed": 2,
+      "renderedChars": 189,
+      "lastUser": "build and check types"
+    },
+    {
+      "fixture": "synthetic",
+      "arm": "legacy",
+      "budgetTokens": 1024,
+      "retention": 0,
+      "recovered": 0,
+      "needed": 2,
+      "renderedChars": 189,
+      "lastUser": "build and check types"
+    },
+    {
+      "fixture": "synthetic",
+      "arm": "legacy",
+      "budgetTokens": 2048,
+      "retention": 0,
+      "recovered": 0,
+      "needed": 2,
+      "renderedChars": 189,
+      "lastUser": "build and check types"
+    },
+    {
+      "fixture": "synthetic",
+      "arm": "platonic",
+      "budgetTokens": 256,
+      "retention": 1,
+      "recovered": 2,
+      "needed": 2,
+      "renderedChars": 286,
+      "lastUser": "build and check types"
+    },
+    {
+      "fixture": "synthetic",
+      "arm": "platonic",
+      "budgetTokens": 512,
+      "retention": 1,
+      "recovered": 2,
+      "needed": 2,
+      "renderedChars": 286,
+      "lastUser": "build and check types"
+    },
+    {
+      "fixture": "synthetic",
+      "arm": "platonic",
+      "budgetTokens": 1024,
+      "retention": 1,
+      "recovered": 2,
+      "needed": 2,
+      "renderedChars": 286,
+      "lastUser": "build and check types"
+    },
+    {
+      "fixture": "synthetic",
+      "arm": "platonic",
+      "budgetTokens": 2048,
+      "retention": 1,
+      "recovered": 2,
+      "needed": 2,
+      "renderedChars": 286,
+      "lastUser": "build and check types"
+    },
+    {
+      "fixture": "synthetic",
+      "arm": "platonic+eviction",
+      "budgetTokens": 256,
+      "retention": 1,
+      "recovered": 2,
+      "needed": 2,
+      "renderedChars": 185,
+      "lastUser": "build and check types"
+    },
+    {
+      "fixture": "synthetic",
+      "arm": "platonic+eviction",
+      "budgetTokens": 512,
+      "retention": 1,
+      "recovered": 2,
+      "needed": 2,
+      "renderedChars": 185,
+      "lastUser": "build and check types"
+    },
+    {
+      "fixture": "synthetic",
+      "arm": "platonic+eviction",
+      "budgetTokens": 1024,
+      "retention": 1,
+      "recovered": 2,
+      "needed": 2,
+      "renderedChars": 185,
+      "lastUser": "build and check types"
+    },
+    {
+      "fixture": "synthetic",
+      "arm": "platonic+eviction",
+      "budgetTokens": 2048,
+      "retention": 1,
+      "recovered": 2,
+      "needed": 2,
+      "renderedChars": 185,
+      "lastUser": "build and check types"
+    }
+  ],
+  "acceptance": {
+    "pass": true,
+    "failures": []
+  }
+}

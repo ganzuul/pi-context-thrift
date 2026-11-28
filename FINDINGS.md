@@ -1106,3 +1106,50 @@ with an inflated 60k estimate but 25% measured usage that reports OK, and a tool
 
 **Open:** `getContextUsage()` is provider-reported and can itself lag; the telemetry
 shows both measured percent and the raw wire estimate so the model can see a disagreement.
+
+## 27. SPEC-v0.4 implemented: steps 1–5 (2026-11-27)
+
+**Step 1 — schema split.** `GoldenFact` now carries three orthogonal axes: `kind`
+(provenance `evidence|decision|entity|chatter`), `stamp` (epistemic `fact|open|conflict|
+superseded`, model-emitted, rendered verbatim, `[fact]` no longer rewritten to `decision`),
+and `drawer` (`who|what|when`, code-derived `deriveDrawer`, WHO→WHEN→WHAT, `refs` recorded
+separately). Back-compatible; bare facts render `[kind]`.
+
+**Step 2 — signal-above-null + certification.** `nullAlignmentScore` (chance baseline; undefined
+when no unpaired candidates) + `minAlignmentMargin` (0.15); gate keeps absolute `minAlignment`
+backstop. `citedToolIds`/`uncitedToolIds`/`influenceFraction` computed and reported, never
+gated. `certifiedToolIds` + `isCertified` (rendered card + off-wire payload, **no
+self-certification**; `[open]` with an id counts); purge tightened: `covered`/`spent` both
+require `isCertified`. `certified ⇒ payloadPresent`. Gate schema widened; `quotaTokens` renamed.
+
+**Step 3 — `planEviction`.** Pure deterministic constrained-knapsack. `B=W−R−M`, `U`, `p=U/B`,
+`Q` in tokens; `θ(p)=θ₀(1+γp²)`; lease value `v_i = base·exp(−Δt/τ)·uniqueness·reacquireCost·
+(1+α·citations)·confidence` (`base` evidence1.0>decision.7>entity.4>chatter.1, thinking=0;
+`reacquireCost` expensive→retained; `[open]/[conflict]`1.5, superseded0.3); evict lowest
+`v_i/s_i` first; **protected** (keep reply, protected tail, active instruction, uncertified)
+never evicted; `certified OR thinking` hard filter; referee; `applied` only if Q met; else
+no eviction + warn + `needsGuideCard`; guide cards from `digestFacts` (no model call).
+`applyPlatonicEjection` gains `opts.only`/`maxEvict`. Config `evictionMode`/`minLeaseValue`/
+`valueGamma`/`idleOccupancyTarget`. **Wired** into `context` hook (compute Q, restrict to
+approved ids when applied; not applied in emergency).
+
+**Step 4 — flip `evictionMode` default `"pressure"`.** `evictionMode:"off"` = v0.3; legacy
+`PI_GOLDEN_MODE=legacy`. (digest no-cap `slice(0,24)` removed; `stamp`/`drawer` rendered.)
+
+**Step 5 — Level-A harness.** `test/retention.mjs` + `bench/retention.json` +
+`bench/RESULTS-retention.md`. Parses pi base64-in-HTML + JSONL fixtures (`PI_REPLAY_FIXTURE`
+glob); arms `no-compaction|legacy|platonic|platonic+eviction`; budgets 256/512/1024/2048
+tokens; measures needed-tool-id evidence retention (rendered card / recallable / verbatim
+tail); states **transport-invariant, not answer correctness**; deterministic; synthetic
+self-test passes (`no-compaction=1, legacy=0, platonic=1, platonic+eviction=1`); acceptance
+`platonic+eviction ≥ platonic ≥ legacy`. Level B documented only. No live inference in CI.
+
+**Verification.** `node test/platonic.mjs` **135 passed, 0 failed**; `node test/run.mjs`
+**191 passed, 0 failed**; `node test/retention.mjs` PASS; loader probe 0 errors. **This
+implementation does not commit or push.**
+
+**Open:** `score` inflation vs `nullScore` (verified numerically in tests but k-NN self/pair
+inclusion remains a calibration note); `needed-evidence` ground truth heuristic fuzzy;
+`θ0/γ/minLeaseValue/τ/α` are conservative defaults pending harness tuning; PMI kernel +
+embeddings remain deferred (`PATHS-NOT-TAKEN.md`); `Φ` convergence is intuition + test, not
+a proof; `<context-status>` kept orthogonal. Steps marked in `SPEC-v0.4.md` §8/§11.

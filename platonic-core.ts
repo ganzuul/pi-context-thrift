@@ -28,17 +28,28 @@ import type { AnyMessage } from "./golden-core";
 // Facts — the datapoints of the task reality Z
 // ---------------------------------------------------------------------------
 
-export type FactKind = "decision" | "evidence" | "open" | "conflict" | "superseded" | "entity";
+/** Provenance / value class (v0.4 separates this from `stamp`). */
+export type FactKind = "evidence" | "decision" | "entity" | "chatter";
 
-export const FACT_KINDS: readonly FactKind[] = [
-  "decision", "evidence", "open", "conflict", "superseded", "entity",
-];
+/** Epistemic stamp, model-emitted, rendered verbatim (v0.4). */
+export type Stamp = "fact" | "open" | "conflict" | "superseded";
+
+/** Filing drawer, derived in code (v0.4). */
+export type Drawer = "who" | "what" | "when";
+
+export const FACT_KINDS: readonly FactKind[] = ["evidence", "decision", "entity", "chatter"];
+export const STAMPS: readonly Stamp[] = ["fact", "open", "conflict", "superseded"];
+export const DRAWERS: readonly Drawer[] = ["who", "what", "when"];
 
 /** A single durable claim in the platonic task model. */
 export interface GoldenFact {
   /** Canonical, stable id: short hash of (kind + normalized text). */
   id: string;
   kind: FactKind;
+  /** v0.4 epistemic stamp (model-emitted, rendered verbatim). */
+  stamp?: Stamp;
+  /** v0.4 filing drawer (code-derived). */
+  drawer?: Drawer;
   /** Dense, absolute, self-contained statement. Never "the above"/"this turn". */
   text: string;
   /** Common coordinate system across views: tool ids, paths, other fact ids. */
@@ -52,6 +63,8 @@ export interface PlatonicConfig {
   alignmentK: number;
   /** Minimum alignment score for a compaction to be allowed to purge. */
   minAlignment: number;
+  /** v0.4 signal-above-null: score − nullScore must clear this margin (§5.5). */
+  minAlignmentMargin: number;
   /** Minimum number of tagged summary lines for the summary to be valid. */
   summaryMinLines: number;
   /** Soft cap on rendered fact lines (oldest facts fold into a digest). */
@@ -66,11 +79,20 @@ export interface PlatonicConfig {
   emergencyEstimateSafety: number;
   /** Minimum gap between model-triggered golden_compact calls (ms). */
   compactCooldownMs: number;
+  /** v0.4 eviction planner; `off` keeps v0.3 fixed-band behavior. */
+  evictionMode: EvictionMode;
+  /** v0.4 θ₀ in θ(p)=θ₀(1+γp²). */
+  minLeaseValue: number;
+  /** v0.4 γ curvature. */
+  valueGamma: number;
+  /** v0.4 β idle target occupancy. */
+  idleOccupancyTarget: number;
 }
 
 export const DEFAULT_PLATONIC_CONFIG: PlatonicConfig = {
   alignmentK: 3,
   minAlignment: 0.5,
+  minAlignmentMargin: 0.15,
   summaryMinLines: 1,
   maxFactLines: 60,
   maxFactLineChars: 300,
@@ -78,6 +100,10 @@ export const DEFAULT_PLATONIC_CONFIG: PlatonicConfig = {
   emergencyTailResultChars: 2000,
   emergencyEstimateSafety: 2.5,
   compactCooldownMs: 15000,
+  evictionMode: "pressure",
+  minLeaseValue: 0.35,
+  valueGamma: 1.0,
+  idleOccupancyTarget: 0.7,
 };
 
 function num(v: unknown, dflt: number): number {
@@ -89,6 +115,7 @@ export function parsePlatonicConfig(raw: unknown): PlatonicConfig {
   return {
     alignmentK: Math.max(1, Math.floor(num(o.alignmentK, DEFAULT_PLATONIC_CONFIG.alignmentK))),
     minAlignment: Math.min(1, Math.max(0, num(o.minAlignment, DEFAULT_PLATONIC_CONFIG.minAlignment))),
+    minAlignmentMargin: Math.min(1, Math.max(0, num(o.minAlignmentMargin, DEFAULT_PLATONIC_CONFIG.minAlignmentMargin))),
     summaryMinLines: Math.max(1, Math.floor(num(o.summaryMinLines, DEFAULT_PLATONIC_CONFIG.summaryMinLines))),
     maxFactLines: Math.max(2, Math.floor(num(o.maxFactLines, DEFAULT_PLATONIC_CONFIG.maxFactLines))),
     maxFactLineChars: Math.max(120, Math.floor(num(o.maxFactLineChars, DEFAULT_PLATONIC_CONFIG.maxFactLineChars))),
@@ -96,6 +123,10 @@ export function parsePlatonicConfig(raw: unknown): PlatonicConfig {
     emergencyTailResultChars: Math.max(400, Math.floor(num(o.emergencyTailResultChars, DEFAULT_PLATONIC_CONFIG.emergencyTailResultChars))),
     emergencyEstimateSafety: Math.min(4, Math.max(1, num(o.emergencyEstimateSafety, DEFAULT_PLATONIC_CONFIG.emergencyEstimateSafety))),
     compactCooldownMs: Math.max(0, Math.floor(num(o.compactCooldownMs, DEFAULT_PLATONIC_CONFIG.compactCooldownMs))),
+    evictionMode: o.evictionMode === "off" ? "off" : "pressure",
+    minLeaseValue: num(o.minLeaseValue, DEFAULT_PLATONIC_CONFIG.minLeaseValue),
+    valueGamma: num(o.valueGamma, DEFAULT_PLATONIC_CONFIG.valueGamma),
+    idleOccupancyTarget: num(o.idleOccupancyTarget, DEFAULT_PLATONIC_CONFIG.idleOccupancyTarget),
   };
 }
 
@@ -138,12 +169,10 @@ function refOverlap(a: GoldenFact, b: GoldenFact): number {
 }
 
 const COMPLEMENTARY: Record<FactKind, FactKind[]> = {
-  decision: ["evidence", "open", "conflict"],
-  evidence: ["decision", "conflict", "superseded"],
-  open: ["evidence", "decision"],
-  conflict: ["evidence", "decision", "superseded"],
-  superseded: ["decision", "evidence"],
-  entity: ["decision", "evidence", "open", "conflict", "superseded"],
+  decision: ["evidence", "entity"],
+  evidence: ["decision", "entity"],
+  entity: ["decision", "evidence"],
+  chatter: [],
 };
 
 function kindAffinity(a: FactKind, b: FactKind): number {
@@ -194,6 +223,8 @@ export interface AlignmentResult {
   paired: number;
   totalSource: number;
   perFact: { id: string; score: number }[];
+  /** Chance baseline (§5.5); undefined when no unpaired candidates. */
+  nullScore?: number;
 }
 
 /**
@@ -217,7 +248,24 @@ export function mutualKnNAlignment(X: GoldenFact[], Y: GoldenFact[], k: number):
     perFact.push({ id: x.id, score: overlap / Math.min(k, Math.max(1, sx.length)) });
   }
   const score = perFact.reduce((s, p) => s + p.score, 0) / X.length;
-  return { score, paired, totalSource: X.length, perFact };
+  return { score, paired, totalSource: X.length, perFact, nullScore: nullAlignmentScore(X, Y) };
+}
+
+/**
+ * Null alignment baseline (paper-style chance level, spec §5.5): mean `factKernel` between
+ * each X evidence fact and every Y fact that is NOT its paired observation (no shared ref).
+ * `undefined` when one Y fact or no unpaired candidates exist → absolute floor alone applies.
+ */
+export function nullAlignmentScore(X: GoldenFact[], Y: GoldenFact[]): number | undefined {
+  if (X.length === 0 || Y.length === 0) return undefined;
+  const vals: number[] = [];
+  for (const x of X) {
+    const unpaired = Y.filter((y) => !sameDatapoint(x, y));
+    if (unpaired.length === 0) continue;                 // no unpaired candidates for this x
+    for (const y of unpaired) vals.push(factKernel(x, y));
+  }
+  if (vals.length === 0) return undefined;               // one Y fact, or all paired → no baseline
+  return vals.reduce((s, v) => s + v, 0) / vals.length;
 }
 
 // ---------------------------------------------------------------------------
@@ -303,6 +351,8 @@ export function extractTranscriptFacts(messages: AnyMessage[], baseTs = 0): Extr
         facts.push({
           id: makeFactId("evidence", text, [id]),
           kind: "evidence",
+          stamp: "fact",
+          drawer: deriveDrawer(text),
           text,
           refs: [id],
           source: { toolId: id, msgTs: ts },
@@ -321,6 +371,8 @@ export function extractTranscriptFacts(messages: AnyMessage[], baseTs = 0): Extr
         facts.push({
           id: makeFactId("entity", clean, refs),
           kind: "entity",
+          stamp: "fact",
+          drawer: "who",
           text: `User asked: ${clean.length > 300 ? `${clean.slice(0, 297)}…` : clean}`,
           refs,
           source: { msgTs: ts },
@@ -339,6 +391,8 @@ export function extractTranscriptFacts(messages: AnyMessage[], baseTs = 0): Extr
         facts.push({
           id: makeFactId("decision", clean, refs),
           kind: "decision",
+          stamp: "fact",
+          drawer: deriveDrawer(clean),
           text: clean.length > 300 ? `${clean.slice(0, 297)}…` : clean,
           refs,
           source: { msgTs: ts },
@@ -351,6 +405,8 @@ export function extractTranscriptFacts(messages: AnyMessage[], baseTs = 0): Extr
         facts.push({
           id: makeFactId("entity", `tool call ${id}`, refs),
           kind: "entity",
+          stamp: "fact",
+          drawer: "who",
           text: `Tool call ${id.slice(0, 8)} issued.`,
           refs,
           source: { toolId: id, msgTs: ts },
@@ -362,14 +418,27 @@ export function extractTranscriptFacts(messages: AnyMessage[], baseTs = 0): Extr
   return { facts, payloads, toolIds, userTexts, replyTexts };
 }
 
-const TAG_TO_KIND: Record<string, FactKind> = {
-  fact: "decision",
-  open: "open",
-  conflict: "conflict",
-  superseded: "superseded",
-  entity: "entity",
-  evidence: "evidence",
+// stamp → provenance kind + epistemic stamp. `[fact]` is rendered verbatim; kind set in code.
+const TAG_TO_STAMP_KIND: Record<string, { stamp: Stamp; kind: FactKind }> = {
+  fact: { stamp: "fact", kind: "decision" },
+  open: { stamp: "open", kind: "decision" },
+  conflict: { stamp: "conflict", kind: "decision" },
+  superseded: { stamp: "superseded", kind: "decision" },
+  entity: { stamp: "fact", kind: "entity" },
+  evidence: { stamp: "fact", kind: "evidence" },
 };
+
+const ORDERING_RE = /\b(before|after|deadline|due|then|next|previously|earlier|later|on or before|by\s+\d{4})\b/i;
+const ISO_DATE_RE = /\b\d{4}-\d{2}-\d{2}\b/;
+const MONTH_RE = /\b(jan(uary)?|feb(ruary)?|mar(ch)?|apr(il)?|may|jun(e)?|jul(y)?|aug(ust)?|sep(t|tember)?|oct(ober)?|nov(ember)?|dec(ember)?)\b/i;
+const WHO_RE = /\b(user|assistant|agent|bot|model|you|person|people|named|@[a-z0-9_-]+)\b/i;
+
+/** Deterministic drawer derivation (v0.4 FR-6). Tie-break order: WHO → WHEN → WHAT. `refs` recorded separately. */
+export function deriveDrawer(text: string): Drawer {
+  if (WHO_RE.test(text)) return "who";
+  if (ORDERING_RE.test(text) || ISO_DATE_RE.test(text) || MONTH_RE.test(text)) return "when";
+  return "what";
+}
 
 /**
  * Build the SUMMARY view Y from the model's tagged evidence lines. A line must carry
@@ -382,7 +451,7 @@ export function parseSummaryFacts(text: string, ts: number): ValidationResult {
   for (const line of lines) {
     const m = /^\[(fact|open|conflict|superseded|entity|evidence)\]\s*(.+)$/i.exec(line);
     if (!m) { problems.push(`untagged line: ${line.slice(0, 60)}`); continue; }
-    const kind = TAG_TO_KIND[m[1].toLowerCase()];
+    const { stamp, kind } = TAG_TO_STAMP_KIND[m[1].toLowerCase()];
     const body = m[2].trim();
     if (body.length < 12) { problems.push(`too-short line: ${body}`); continue; }
     if (/\b(the above|the user above|this turn|the plan|the evidence above|as discussed)\b/i.test(body)) {
@@ -393,6 +462,8 @@ export function parseSummaryFacts(text: string, ts: number): ValidationResult {
     facts.push({
       id: makeFactId(kind, body, refs),
       kind,
+      stamp,                       // v0.4: epistemic stamp rendered verbatim; `[fact]` NOT rewritten
+      drawer: deriveDrawer(body),  // v0.4: WHO → WHEN → WHAT, code-derived
       text: body,
       refs,
       source: { msgTs: ts },
@@ -423,6 +494,12 @@ export interface GateResult {
   allow: boolean;
   alignment: AlignmentResult;
   reasons: string[];
+  /** v0.4 FR-1 reported metric (not gated). */
+  citedToolIds: string[];
+  uncitedToolIds: string[];
+  influenceFraction: number;
+  /** v0.4 FR-3 certified tenants. */
+  certifiedToolIds: string[];
 }
 
 /**
@@ -451,12 +528,58 @@ export function compactionGate(input: GateInput): GateResult {
   else if (alignment.score < input.cfg.minAlignment) {
     reasons.push(`alignment ${alignment.score.toFixed(2)} < ${input.cfg.minAlignment.toFixed(2)}`);
   }
+  // v0.4 FR-5 signal-above-null: a high absolute score isn't enough if it's no above chance.
+  if (X.length > 0 && alignment.nullScore !== undefined &&
+      alignment.score - alignment.nullScore < input.cfg.minAlignmentMargin) {
+    reasons.push(`score−null ${(alignment.score - alignment.nullScore).toFixed(2)} < margin ${input.cfg.minAlignmentMargin.toFixed(2)}`);
+  }
 
   // Entity-only turns have no tool evidence; a tagged decision fact is enough.
   const noEvidence = input.transcript.toolIds.length === 0;
   if (noEvidence && !input.summary.ok) reasons.push("no evidence and no valid summary");
 
-  return { allow: reasons.length === 0, alignment, reasons };
+  // v0.4 FR-1/FR-3 influence + certification.
+  const cited = citedToolIds(input.transcript, input.summary);
+  const payloadPresent = (id: string) => !!input.transcript.payloads[id];
+  const certifiedToolIds = [...cited.cited].filter((id) => payloadPresent(id)); // certified ⇒ payloadPresent
+  return {
+    allow: reasons.length === 0, alignment, reasons,
+    citedToolIds: [...cited.cited],
+    uncitedToolIds: [...cited.uncited],
+    influenceFraction: input.transcript.toolIds.length
+      ? cited.cited.size / input.transcript.toolIds.length : 0,
+    certifiedToolIds,
+  };
+}
+
+/**
+ * v0.4 FR-1/FR-3. `citingFacts = summary.facts ∪ transcript.facts.filter(kind∈{decision,entity})`.
+ * A tool id is cited iff some citing fact `refs` it. **Self-certification blocked**: a fact
+ * whose ONLY ref is its own `source.toolId` can't certify that id. `[open]` with an id counts.
+ * (certified ⇒ verbatim payload present is applied by the caller.)
+ */
+export function citedToolIds(
+  transcript: Extracted,
+  summary: ValidationResult,
+): { cited: Set<string>; uncited: Set<string> } {
+  const citing = [
+    ...summary.facts,
+    ...transcript.facts.filter((f) => f.kind === "decision" || f.kind === "entity"),
+  ];
+  const ids = transcript.toolIds.length ? transcript.toolIds : [...transcript.payloads ? Object.keys(transcript.payloads) : []];
+  const cited = new Set<string>(), uncited = new Set<string>();
+  for (const id of ids) {
+    const refs = citing.some((f) => f.refs.includes(id));
+    const selfOnly = citing.some((f) => f.source?.toolId === id && f.refs.length === 1);
+    (refs && !selfOnly ? cited : uncited).add(id);
+  }
+  return { cited, uncited };
+}
+
+/** v0.4 FR-3 reconciliation: is `id` certified (rendered card + off-wire payload, no self-only)? */
+export function isCertified(id: string, facts: GoldenFact[], payloads: Record<string, string>): boolean {
+  if (!payloads[id]) return false;
+  return facts.some((f) => f.refs.includes(id)) && !facts.some((f) => f.source?.toolId === id && f.refs.length === 1);
 }
 
 // ---------------------------------------------------------------------------
@@ -471,7 +594,7 @@ export interface PlatonicEntryLike {
   keepTs?: number;
   facts?: GoldenFact[];
   payloads?: Record<string, string>;
-  gate?: { allow: boolean; score: number; k: number };
+  gate?: { allow: boolean; score: number; k: number; [k: string]: unknown };
 }
 
 const PREAMBLE =
@@ -479,14 +602,22 @@ const PREAMBLE =
   "Each fact is a projection of the same task state; relations between facts (shared paths, tool ids, " +
   "and tags) are what matter. A handle like '[golden] ... recall(...)' points to verbatim tool output " +
   "still stored off-wire: use golden_recall(id) when you need the exact result. " +
-  "Act on [decision]/[evidence] facts; re-check anything marked [open] or [conflict].\n";
+  "Act on [fact] facts; re-check anything marked [open] or [conflict]; [superseded] is no longer true.\n";
 
 /** Fold the oldest facts into one dense digest fact (never lose their coordinates). */
 export function digestFacts(facts: GoldenFact[], ts: number): GoldenFact {
-  const refs = [...new Set(facts.flatMap((f) => f.refs))].slice(0, 24);
+  const refs = [...new Set(facts.flatMap((f) => f.refs))];  // v0.4: retain ALL refs, no cap
   const lines = facts.slice(0, 60).map((f) => `${f.kind}:${f.text.slice(0, 160)}`);
   const text = `Settled earlier work (${facts.length} facts): ${lines.join(" | ").slice(0, 1200)}`;
-  return { id: makeFactId("decision", text, refs), kind: "decision", text, refs, ts };
+  return { id: makeFactId("decision", text, refs), kind: "decision", stamp: "fact", drawer: "what", text, refs, ts };
+}
+
+/** Render label: kind, plus stamp + drawer when present. `[kind]` when bare (back-compat). */
+function factLabel(f: GoldenFact): string {
+  const parts: string[] = [f.kind];
+  if (f.stamp) parts.push(f.stamp);
+  if (f.drawer) parts.push(f.drawer.toUpperCase());
+  return parts.join("·");
 }
 
 /**
@@ -501,12 +632,12 @@ export function renderPlatonic(facts: GoldenFact[], cfg: PlatonicConfig): string
   // into one pointer line instead; the full bodies stay in the off-wire payload index.
   const durable = facts.filter((f) => f.source?.emergency !== true);
   const raw = facts.filter((f) => f.source?.emergency === true);
-  const lines = durable.map((f) => `- ${f.id} [${f.kind}] ${f.text.slice(0, cfg.maxFactLineChars)}${f.refs.length ? ` (refs: ${f.refs.slice(0, 6).join(", ")})` : ""}`);
+  const lines = durable.map((f) => `- ${f.id} [${factLabel(f)}] ${f.text.slice(0, cfg.maxFactLineChars)}${f.refs.length ? ` (refs: ${f.refs.slice(0, 6).join(", ")})` : ""}`);
   if (raw.length) lines.push(`- [golden] ${raw.length} raw tool output(s) captured off-wire; use golden_recall('<id>') for the exact body`);
   if (lines.length <= cfg.maxFactLines) return `${PREAMBLE}${lines.join("\n")}`;
   const drop = lines.length - cfg.maxFactLines + 1;
   const folded = digestFacts(facts.slice(0, drop), facts[drop - 1]?.ts ?? Date.now());
-  return `${PREAMBLE}${lines.slice(drop).join("\n")}\n- ${folded.id} [decision] ${folded.text} (refs: ${folded.refs.slice(0, 6).join(", ")})`;
+  return `${PREAMBLE}${lines.slice(drop).join("\n")}\n- ${folded.id} [${factLabel(folded)}] ${folded.text} (refs: ${folded.refs.slice(0, 6).join(", ")})`;
 }
 
 /** All facts in store order, oldest first. */
@@ -590,6 +721,7 @@ export function applyPlatonicEjection(
   spentIds: Set<string>,
   coverage: { bands: PCoverageBand[]; payloads: Record<string, string> },
   facts: GoldenFact[],
+  opts?: { only?: Set<string>; maxEvict?: number },
 ): PEjectionResult {
   const tailKeep = cfg.tailKeepToolResults ?? 4;
   const toolIdx: number[] = [];
@@ -613,10 +745,16 @@ export function applyPlatonicEjection(
       const tr = m as AnyMessage & { toolCallId?: string; toolName?: string; content?: unknown[] };
       const id = tr.toolCallId ?? "";
       if (tr.toolName === "golden_recall") return m; // explicitly requested verbatim body
-      const covered = band?.allow === true;
-      const spentWithPayload = spentIds.has(id) && !!coverage.payloads[id];
+      // v0.4 FR-3: no eviction without a valid certificate. Covered bands were gated on
+      // summary validity + payload; per-tenant we still require a rendered card referencing
+      // this id and an off-wire verbatim payload, with no self-only certification.
+      const covered = band?.allow === true && isCertified(id, facts, coverage.payloads);
+      const spentWithPayload = spentIds.has(id) && !!coverage.payloads[id] && isCertified(id, facts, coverage.payloads);
       if (!covered && !spentWithPayload) return m;
       if (!covered && protectedIds.has(id)) return m;
+      // v0.4 pressure planner: restrict tool-result eviction to the planned ids / quota.
+      if (opts?.only && !opts.only.has(id)) return m;
+      if (opts?.maxEvict !== undefined && ejected >= opts.maxEvict) return m;
       const imgs = (Array.isArray(tr.content) ? tr.content : []).filter((c) => c && (c as { type?: string }).type === "image");
       bytesRemoved += verbatimBytes(m);
       changed = true;
@@ -712,7 +850,132 @@ export function contextStatusText(s: ContextStatusInput): string {
 }
 
 // ---------------------------------------------------------------------------
+// Pressure-driven eviction planner (v0.4 FR-4/FR-8) — internal only
+// ---------------------------------------------------------------------------
+
+export type EvictionMode = "off" | "pressure";
+
+export interface Tenant {
+  id: string;
+  kind: FactKind | "thinking" | "chatter";
+  /** size in tokens */
+  tokens: number;
+  /** last relevant timestamp (ms) */
+  ts: number;
+  /** v0.4 certified (rendered card + payload, no self-only) */
+  certified: boolean;
+  /** keep reply, protected tail, active instruction, uncertified — never evicted */
+  protected: boolean;
+  citations?: number;
+  reacquireCost?: number;   // [0.5,2]; expensive-to-reacquire => retained
+  uniqueness?: number;      // [0.2,1]
+  confidence?: number;      // multiplier; [open]/[conflict] >1
+  stamp?: Stamp;
+}
+
+export interface EvictionCfg {
+  window: number;
+  reserve: number;
+  margin: number;
+  systemTokens?: number;
+  toolTokens?: number;
+  /** override total used U */
+  usedTokens?: number;
+  idle?: boolean;
+  theta0?: number;
+  gamma?: number;
+  tauMs?: number;
+  alpha?: number;
+  idleOccupancyTarget?: number;
+  now?: number;
+}
+
+export interface EvictedItem { id: string; valueDensity: number; certificate?: string; }
+
+export interface EvictionPlan {
+  mode: EvictionMode;
+  pressure: number;
+  budgetTokens: number;
+  usedTokens: number;
+  quotaTokens: number;
+  evicted: EvictedItem[];
+  retained: string[];
+  applied: boolean;
+  /** when no candidate set can meet Q, a guide card should be emitted */
+  needsGuideCard: boolean;
+  warnings: string[];
+}
+
+const BASE_VALUE: Record<string, number> = { evidence: 1.0, decision: 0.7, entity: 0.4, chatter: 0.1 };
+
+function clamp(x: number, lo: number, hi: number): number { return Math.min(hi, Math.max(lo, x)); }
+
+function confidenceForStamp(stamp?: Stamp): number {
+  if (stamp === "open" || stamp === "conflict") return 1.5;
+  if (stamp === "superseded") return 0.3;
+  return 1;
+}
+
+/** Deterministic lease value `v_i`. */
+export function leaseValue(t: Tenant, now: number, tauMs = 30 * 60_000, alpha = 1): number {
+  const base = t.kind === "thinking" ? 0 : (BASE_VALUE[t.kind] ?? 0.1);
+  if (base === 0) return 0;
+  const decay = Math.exp(-Math.max(0, now - t.ts) / Math.max(1, tauMs));
+  return base * decay * clamp(t.uniqueness ?? 1, 0.2, 1) * clamp(t.reacquireCost ?? 1, 0.5, 2)
+    * (1 + alpha * (t.citations ?? 0)) * (t.confidence ?? confidenceForStamp(t.stamp));
+}
+
+/**
+ * Greedy constrained-knapsack eviction. Evict lowest `v_i/s_i` first among eligible
+ * (certified-or-thinking, not protected, below θ(p)) tenants until freed tokens >= Q.
+ * Never evicts protected or uncertified. Referee validates the plan; if Q can't be met
+ * the plan is NOT applied (fall back to no eviction + warning) and a guide card is flagged.
+ */
+export function planEviction(tenants: Tenant[], cfg: EvictionCfg): EvictionPlan {
+  const theta0 = cfg.theta0 ?? 0.35, gamma = cfg.gamma ?? 1.0, tauMs = cfg.tauMs ?? 30 * 60_000, alpha = cfg.alpha ?? 1;
+  const beta = cfg.idleOccupancyTarget ?? 0.7, now = cfg.now ?? Date.now();
+  const budgetTokens = Math.max(0, cfg.window - cfg.reserve - cfg.margin);
+  const usedTokens = cfg.usedTokens ?? (cfg.systemTokens ?? 0) + (cfg.toolTokens ?? 0) + tenants.reduce((s, t) => s + t.tokens, 0);
+  const pressure = budgetTokens > 0 ? usedTokens / budgetTokens : Infinity;
+  const quotaTokens = Math.max(0, cfg.idle ? usedTokens - beta * budgetTokens : usedTokens - budgetTokens);
+  const theta = theta0 * (1 + gamma * pressure * pressure);
+
+  const value = new Map(tenants.map((t) => [t.id, leaseValue(t, now, tauMs, alpha)]));
+  const density = (t: Tenant) => (value.get(t.id) ?? 0) / Math.max(1, t.tokens);
+  const eligible = tenants.filter((t) =>
+    !t.protected && (t.certified || t.kind === "thinking") && (value.get(t.id) ?? 0) < theta);
+  const sorted = [...eligible].sort((a, b) => density(a) - density(b));
+
+  let freed = 0;
+  const evicted: EvictedItem[] = [];
+  for (const t of sorted) {
+    if (freed >= quotaTokens) break;
+    evicted.push({ id: t.id, valueDensity: density(t) });
+    freed += t.tokens;
+  }
+
+  // Referee.
+  const warnings: string[] = [];
+  for (const e of evicted) {
+    const t = tenants.find((x) => x.id === e.id)!;
+    if (t.protected) warnings.push(`protected tenant ${e.id} would be evicted`);
+    if (!t.certified && t.kind !== "thinking") warnings.push(`uncertified tenant ${e.id} would be evicted`);
+  }
+  const retained = tenants.filter((t) => !evicted.some((e) => e.id === t.id)).map((t) => t.id);
+  const applied = warnings.length === 0 && freed >= quotaTokens;
+  if (!applied) warnings.push(`cannot meet quota ${quotaTokens}; freed ${freed} — left verbatim + warn`);  // honest growth
+  const needsGuideCard = !applied && eligible.length > 0 && quotaTokens > 0;
+
+  return {
+    mode: "pressure",
+    pressure, budgetTokens, usedTokens, quotaTokens,
+    evicted: applied ? evicted : [], retained, applied, needsGuideCard, warnings,
+  };
+}
+
+// ---------------------------------------------------------------------------
 // Emergency / overflow fold — a DIFFERENT operator from knowledge compaction
+// ---------------------------------------------------------------------------
 // ---------------------------------------------------------------------------
 //
 // The gate above is deliberately conservative: it protects information transfer when
@@ -765,7 +1028,7 @@ export function buildEmergencyFacts(messages: AnyMessage[], ts: number): GoldenF
         const excerpt = verbatim.length > 280 ? `${verbatim.slice(0, 277)}…` : verbatim;
         const name = (m as AnyMessage & { toolName?: string }).toolName ?? "tool";
         const text = `${name} #${id.slice(0, 8)} returned: ${excerpt.replace(/\s+/g, " ")}`;
-        out.push({ id: makeFactId("evidence", text, [id]), kind: "evidence", text, refs: [id], source: { toolId: id, msgTs: tsM, emergency: true }, ts: tsM });
+        out.push({ id: makeFactId("evidence", text, [id]), kind: "evidence", stamp: "fact", drawer: deriveDrawer(text), text, refs: [id], source: { toolId: id, msgTs: tsM, emergency: true }, ts: tsM });
       }
       continue;
     }
@@ -777,7 +1040,7 @@ export function buildEmergencyFacts(messages: AnyMessage[], ts: number): GoldenF
         const refs = extractRefs(body);
         out.push({
           id: makeFactId(m.role === "user" ? "entity" : "decision", body, refs),
-          kind: m.role === "user" ? "entity" : "decision",
+          kind: m.role === "user" ? "entity" : "decision", stamp: "fact", drawer: m.role === "user" ? "who" : deriveDrawer(body),
           text: m.role === "user" ? `User asked: ${body}` : body,
           refs, source: { msgTs: tsM, emergency: true }, ts: tsM,
         });
@@ -826,6 +1089,10 @@ export function emergencyFold(
   }
   const protectedIdx = new Set<number>();
   for (let i = Math.max(0, messages.length - level.tailMessages); i < messages.length; i++) protectedIdx.add(i);
+  // v0.4 FR-3/protected: the ACTIVE user instruction (most recent user message) is never
+  // folded, even at the most aggressive level — folding it makes the user's message empty.
+  let activeInstruction = -1;
+  for (let i = messages.length - 1; i >= 0; i--) { if (messages[i].role === "user") { activeInstruction = i; break; } }
 
   const isReasoning = (b: unknown): boolean => {
     const t = (b as { type?: string } | null)?.type;
@@ -857,6 +1124,8 @@ export function emergencyFold(
       const handle = formatRecallHandle(tr.toolName ?? "tool", id || "unknown", facts, seq, verbatimBytes(m));
       return { ...m, content: [{ type: "text", text: handle }, ...imgs] } as AnyMessage;
     }
+    if (m.role === "user" && i === activeInstruction) return m; // keep the current task verbatim
+
     if (m.role === "assistant" || m.role === "user") {
       const arr = Array.isArray(m.content) ? m.content : [];
       const keptReasoning = arr.filter((b) => !isReasoning(b));

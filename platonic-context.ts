@@ -48,6 +48,7 @@ import {
   buildEmergencyFacts,
   compactionGate,
   contextStatusText,
+  planEviction,
   coverageFromPlatonic,
   EMERGENCY_LEVELS,
   emergencyFold,
@@ -68,7 +69,7 @@ const GOLDEN_SECTION_NAME = "golden";
 interface PEntry extends GoldenEntry {
   facts?: GoldenFact[];
   payloads?: Record<string, string>;
-  gate?: { allow: boolean; score: number; k: number; reasons: string[] };
+  gate?: { allow: boolean; score: number; k: number; reasons: string[]; [k: string]: unknown };
 }
 
 interface State {
@@ -77,6 +78,8 @@ interface State {
   entries: PEntry[];
   seq: number;
   cwd: string;
+  sessionId: string;
+  persisted: boolean;
   runSystemPrompt?: string;
   runGoldenRender?: string;
   wireSystem?: string;
@@ -92,12 +95,24 @@ interface State {
   pendingContextEstimate?: { modelKey: string; tokens: number };
 }
 
-function resolveStorePath(cfg: GoldenConfig, cwd: string): string {
+function resolveStorePath(cfg: GoldenConfig, cwd: string, sessionId?: string | null): string {
   const gitRoot = cfg.scope === "git" ? findGitRoot(cwd, existsSync) : null;
-  const key = scopeKeyFor(cfg, cwd, gitRoot);
+  const key = scopeKeyFor(cfg, cwd, gitRoot, sessionId);   // v0.3.1+ per-session scope (remote)
   const rel = cfg.goldenStoreRel;
   const base = isAbsolute(rel) ? dirname(rel) : join(getAgentDir(), dirname(rel));
   return key ? join(base, key, basename(rel)) : join(base, basename(rel));
+}
+
+function extractCtxScope(ctx: unknown): { cwd?: string; sessionId?: string; persisted?: boolean } {
+  const c = ctx as { cwd?: unknown; sessionManager?: { getCwd?: () => unknown; getSessionId?: () => unknown; getSessionFile?: () => unknown } } | undefined;
+  const sm = c?.sessionManager;
+  const smCwd = typeof sm?.getCwd === "function" ? sm.getCwd() : undefined;
+  const rawCwd = typeof smCwd === "string" && smCwd ? smCwd : c?.cwd;
+  const cwd = typeof rawCwd === "string" && rawCwd ? rawCwd : undefined;
+  const rawSid = typeof sm?.getSessionId === "function" ? sm.getSessionId() : undefined;
+  const sessionId = typeof rawSid === "string" && rawSid.trim() ? rawSid.trim() : undefined;
+  const persisted = typeof sm?.getSessionFile === "function" ? Boolean(sm.getSessionFile()) : undefined;
+  return { cwd, sessionId, persisted };
 }
 
 function loadConfig(): { cfg: GoldenConfig; pcfg: PlatonicConfig } {
@@ -209,7 +224,7 @@ export default function platonicContextExtension(pi: ExtensionAPI): void {
   const loaded = loadConfig();
   const state: State = {
     cfg: loaded.cfg, pcfg: loaded.pcfg, entries: [], seq: 0,
-    cwd: process.cwd(), ckptInFlight: false, contextEstimateFactor: 1,
+    cwd: process.cwd(), sessionId: "", persisted: true, ckptInFlight: false, contextEstimateFactor: 1,
   };
 
   // pi freezes the tool list at session start. A long-running session can predate a
@@ -227,10 +242,17 @@ export default function platonicContextExtension(pi: ExtensionAPI): void {
     return buildSessionContext(ctx.sessionManager.getBranch() as never).messages as unknown as AnyMessage[];
   }
 
-  function adoptScope(cwd: unknown): void {
-    if (typeof cwd !== "string" || !cwd || cwd === state.cwd) return;
-    state.cwd = cwd;
-    const p = resolveStorePath(state.cfg, cwd);
+  function currentStorePath(): string { return resolveStorePath(state.cfg, state.cwd, state.sessionId); }
+
+  function adoptScope(ctx: unknown): void {
+    const { cwd, sessionId, persisted } = extractCtxScope(ctx);
+    const changed = (cwd && cwd !== state.cwd) || (sessionId && sessionId !== state.sessionId) ||
+      (persisted !== undefined && persisted !== state.persisted);
+    if (cwd) state.cwd = cwd;
+    if (sessionId) state.sessionId = sessionId;
+    if (persisted !== undefined) state.persisted = persisted;
+    if (!changed) return;
+    const p = currentStorePath();
     ensureDir(p);
     const loadedStore = loadStore(p);
     state.entries = loadedStore.entries;
@@ -238,8 +260,9 @@ export default function platonicContextExtension(pi: ExtensionAPI): void {
   }
 
   async function commitEntry(e: PEntry): Promise<PEntry> {
-    const p = resolveStorePath(state.cfg, state.cwd);
+    const p = currentStorePath();
     ensureDir(p);
+    if (!state.persisted) { state.entries.push(e); return e; }
     await appendLine(p, pLine(e));
     state.entries.push(e);
     return e;
@@ -324,7 +347,7 @@ export default function platonicContextExtension(pi: ExtensionAPI): void {
             Object.entries({ ...transcript.payloads, ...capturedPayloads }).filter(([k]) => !known[k]),
           ),
           gate: { allow: false, score: 0, k: state.pcfg.alignmentK,
-            reasons: ["emergency fold: knowledge gate bypassed at the context-window boundary"] },
+            reasons: ["emergency fold: knowledge gate bypassed at the context-window boundary"], mode: "emergency" },
         };
         const committed = await commitEntry(entry);
         state.lastGate = { allow: false, reasons: entry.gate?.reasons ?? [],
@@ -357,7 +380,12 @@ export default function platonicContextExtension(pi: ExtensionAPI): void {
         coveredTs: plan.coveredTs, keepTs: plan.keepTextTs,
         facts: summary.facts,
         payloads: transcript.payloads,
-        gate: { allow: true, score: gate.alignment.score, k: state.pcfg.alignmentK, reasons: [] },
+        gate: {
+          allow: true, score: gate.alignment.score, k: state.pcfg.alignmentK, reasons: [],
+          nullScore: gate.alignment.nullScore, margin: (gate.alignment.nullScore !== undefined) ? gate.alignment.score - gate.alignment.nullScore : undefined,
+          citedToolIds: gate.citedToolIds, uncitedToolIds: gate.uncitedToolIds,
+          influenceFraction: gate.influenceFraction, certifiedToolIds: gate.certifiedToolIds,
+        },
       };
       const committed = await commitEntry(entry);
       state.lastCkptStatus = `ckpt [${committed.seq}] · align ${gate.alignment.score.toFixed(2)} · facts ${summary.facts.length}`;
@@ -376,17 +404,19 @@ export default function platonicContextExtension(pi: ExtensionAPI): void {
   pi.on("session_start", async (_e, ctx) => {
     const l = loadConfig();
     state.cfg = l.cfg; state.pcfg = l.pcfg;
-    const cwd = typeof ctx?.cwd === "string" && ctx.cwd ? ctx.cwd : process.cwd();
-    state.cwd = cwd;
-    const p = resolveStorePath(state.cfg, cwd);
+    const { cwd, sessionId, persisted } = extractCtxScope(ctx);
+    state.cwd = cwd ?? process.cwd();
+    state.sessionId = sessionId ?? "";
+    state.persisted = persisted ?? true;
+    const p = currentStorePath();
     ensureDir(p);
-    const loadedStore = loadStore(p);
+    const loadedStore = state.persisted ? loadStore(p) : { entries: [] as PEntry[], seq: 0 };
     state.entries = loadedStore.entries;
     state.seq = loadedStore.seq;
   });
 
   pi.on("before_agent_start", (event, ctx) => {
-    adoptScope(ctx?.cwd);
+    adoptScope(ctx);
     state.runSystemPrompt = event.systemPrompt;
     const section = renderPlatonic(facts(), state.pcfg);
     state.runGoldenRender = section;
@@ -395,7 +425,7 @@ export default function platonicContextExtension(pi: ExtensionAPI): void {
 
   pi.on("context", async (event, ctx) => {
     if (!state.cfg.enabled) return;
-    adoptScope(ctx?.cwd);
+    adoptScope(ctx);
     const messages = (event as { messages?: AnyMessage[] }).messages ?? [];
     const projected = toLlmMessages(messages);
     const tools = resolveToolLoadout(messages);
@@ -430,8 +460,15 @@ export default function platonicContextExtension(pi: ExtensionAPI): void {
     // Use only the CURRENT full-wire estimate here; the anchor still drives the ordinary
     // knowledge trigger above.
     const safetyFactor = Math.max(state.pcfg.emergencyEstimateSafety, state.contextEstimateFactor);
-    const fullWireTokens = ((estimateContextChars(system, toLlmMessages(res.messages)) + toolBytes) / 4) * safetyFactor;
-    const emergencyPressure = fullWireTokens;
+    const rawWire = (estimateContextChars(system, toLlmMessages(res.messages)) + toolBytes) / 4;
+    const fullWireTokens = rawWire * safetyFactor;   // used for status + conservative cold start
+    // Emergency trigger uses REAL pressure: the measured last prompt (KV anchor) and the
+    // current raw wire — NOT the 2.5x-inflated estimate. Otherwise it fires at ~17-20%
+    // measured usage (the false-CRITICAL regression), separately from the telemetry fix.
+    const measured = state.kvAnchor?.tokens ?? 0;
+    const emergencyPressure = measured > 0
+      ? Math.max(measured, rawWire)
+      : fullWireTokens;   // cold start, no measurement yet → conservative
     let emergencyFolded = false;
     if (state.cfg.autoCheckpoint && emergencyPressure >= emergencyBudget) {
       emergencyFolded = true;
@@ -458,6 +495,37 @@ export default function platonicContextExtension(pi: ExtensionAPI): void {
         factRefs: chosen.ejected + chosen.trimmed,
         bytesRemoved: chosen.bytesRemoved,
       };
+    }
+
+    // v0.4 pressure-driven eviction planner (FR-4/FR-8), only when not already in
+    // emergency. Compute Q; restrict tool-result eviction to planner-approved ids.
+    let eviction: unknown;
+    if (!emergencyFolded && state.pcfg.evictionMode === "pressure" && window > 0) {
+      const pressureRes = applyPlatonicEjection(messages, state.cfg, spent(), cov, facts());
+      const usedTokens = Math.round((estimateContextChars(system, toLlmMessages(pressureRes.messages)) + toolBytes) / 4);
+      const fset = facts();
+      const protectedTail = Math.max(0, state.cfg.tailKeepToolResults ?? 4);
+      const toolResults = messages.filter((m) => m.role === "toolResult");
+      const tenants = toolResults.map((m, idx) => {
+        const id = (m as { toolCallId?: string }).toolCallId ?? "";
+        return {
+          id, kind: "evidence" as const,
+          tokens: Math.max(1, Math.round(Buffer.byteLength(JSON.stringify(m.content ?? ""), "utf8") / 4)),
+          ts: typeof m.timestamp === "number" ? m.timestamp : Date.now(),
+          certified: fset.some((f) => f.refs.includes(id)) && !fset.some((f) => f.source?.toolId === id && f.refs.length === 1),
+          protected: idx >= toolResults.length - protectedTail, // recent tail + pairing
+        };
+      });
+      const plan = planEviction(tenants, {
+        window, reserve: state.cfg.contextOutputReserveTokens, margin: state.cfg.contextSafetyMarginTokens,
+        systemTokens: Math.round(Buffer.byteLength(system, "utf8") / 4) + Math.round(toolBytes / 4),
+        usedTokens, idle: false, theta0: state.pcfg.minLeaseValue, gamma: state.pcfg.valueGamma, now: Date.now(),
+      });
+      eviction = { pressure: plan.pressure, quotaTokens: plan.quotaTokens, applied: plan.applied, evicted: plan.evicted.length, needsGuideCard: plan.needsGuideCard };
+      if (plan.applied && plan.evicted.length) {
+        const only = new Set(plan.evicted.map((e) => e.id));
+        res = applyPlatonicEjection(messages, state.cfg, spent(), cov, facts(), { only });
+      }
     }
 
     const wireEst = Math.ceil((estimateContextChars(system, toLlmMessages(res.messages)) + toolBytes) / 4);
@@ -703,7 +771,7 @@ export default function platonicContextExtension(pi: ExtensionAPI): void {
       const g = state.lastGate;
       report(ctx, "golden-status", [
         `mode: platonic (PI_GOLDEN_MODE=legacy for the old semantics)`,
-        `store: ${resolveStorePath(state.cfg, state.cwd)}`,
+        `store: ${currentStorePath()}`,
         `entries: ${state.entries.length}, seq: ${state.seq}, facts: ${facts().length}`,
         `payloads: ${Object.keys(coverage().payloads).length}`,
         `gate: ${g ? `${g.allow ? "allow" : "block"} · align ${g.alignment.score.toFixed(2)} (${g.alignment.paired}/${g.alignment.totalSource} paired)` : "none yet"}`,
@@ -771,7 +839,7 @@ export default function platonicContextExtension(pi: ExtensionAPI): void {
       if (!state.cfg.enabled) { ctx.ui.notify("golden-undo: disabled", "warning"); return; }
       const n = parseUndoCount(args ?? "");
       if (n === 0) { ctx.ui.notify("golden-undo: nothing to undo", "info"); return; }
-      const p = resolveStorePath(state.cfg, state.cwd);
+      const p = currentStorePath();
       if (!existsSync(p)) { ctx.ui.notify("golden-undo: no store yet", "info"); return; }
       const undone = join(dirname(p), "golden.undone.jsonl");
       let removed: PEntry[] = [];
