@@ -51,6 +51,13 @@ import {
   planEviction,
   noOutputStreak,
   coverageFromPlatonic,
+  subagentReturnGate,
+  isDeadEnd,
+  deadEndSig,
+  emptyTask,
+  endTask,
+  type TaskRecord,
+  type DeletionReason,
   digestFacts,
   EMERGENCY_LEVELS,
   emergencyFold,
@@ -97,6 +104,8 @@ interface State {
   lastGate?: GateResult;
   lastCompactAt?: number;
   lastStatus?: string;
+  task?: TaskRecord;
+  deadEnds: Set<string>;
   kvAnchor?: KvAnchor;
   contextEstimateFactor: number;
   contextEstimateModelKey?: string;
@@ -235,6 +244,7 @@ export default function platonicContextExtension(pi: ExtensionAPI): void {
   const state: State = {
     cfg: loaded.cfg, pcfg: loaded.pcfg, entries: [], seq: 0,
     cwd: process.cwd(), sessionId: "", persisted: true, ckptInFlight: false, contextEstimateFactor: 1,
+    deadEnds: new Set<string>(),
   };
 
   // pi freezes the tool list at session start. A long-running session can predate a
@@ -276,6 +286,12 @@ export default function platonicContextExtension(pi: ExtensionAPI): void {
   }
 
   async function commitEntry(e: PEntry): Promise<PEntry> {
+    if (state.task) {
+      state.task.factsCreated += e.facts?.length ?? 0;
+      if (e.kind === "checkpoint") state.task.checkpoints += 1;
+      state.task.payloadsStored += Object.keys(e.payloads ?? {}).length;
+      state.task.payloadBytes += Object.values(e.payloads ?? {}).reduce((n, v) => n + Buffer.byteLength(v, "utf8"), 0);
+    }
     const p = currentStorePath();
     ensureDir(p);
     if (!state.persisted) { state.entries.push(e); return e; }
@@ -609,6 +625,19 @@ export default function platonicContextExtension(pi: ExtensionAPI): void {
         timestamp: Date.now(),
       });
     }
+    // dead-end re-entry check: model is repeating a recorded failed/contradicted approach
+    const repeats: string[] = [];
+    for (const m of inMsgs) {
+      if (m.role !== "assistant" || !Array.isArray(m.content)) continue;
+      for (const b of m.content as { type?: string; name?: string; arguments?: unknown }[]) {
+        if (b?.type !== "toolCall") continue;
+        const sig = deadEndSig(b.name ?? "tool", b.arguments ?? "");
+        if (isDeadEnd(state.deadEnds, sig)) repeats.push(sig);
+      }
+    }
+    if (repeats.length) {
+      out.push({ role: "system", content: `<loop-catch>re-entering a recorded dead-end (${repeats.slice(0, 3).join("; ")}); it is marked [conflict]/[superseded]/[open]/failed with a reason — recall it, don't retry.</loop-catch>`, timestamp: Date.now() });
+    }
     if (state.lastStatus) out.push({ role: "system", content: state.lastStatus, timestamp: Date.now() });
     return { messages: out as never };
   });
@@ -660,7 +689,35 @@ export default function platonicContextExtension(pi: ExtensionAPI): void {
 
   pi.on("message_end", (event, ctx) => {
     if (!state.cfg.enabled) return;
-    const m = event.message as { role?: string; timestamp?: number; usage?: { input?: number; cacheRead?: number; cacheWrite?: number } };
+    const m = event.message as { role?: string; timestamp?: number; usage?: { input?: number; cacheRead?: number; cacheWrite?: number; output?: number };
+      content?: { type?: string; name?: string; arguments?: unknown; id?: string }[]; };
+    // per-task accounting
+    if (state.task) {
+      const t = state.task;
+      if (m.role === "assistant") {
+        t.turns += 1;
+        const calls = Array.isArray(m.content) ? m.content.filter((b) => b?.type === "toolCall") : [];
+        t.toolCalls += calls.length;
+        t.tokensOut += m.usage?.output ?? 0;
+        t.tokensIn += m.usage?.input ?? 0;
+        t.cachedTokens += (m.usage?.cacheRead ?? 0) + (m.usage?.cacheWrite ?? 0);
+        // dead-end tracking: failed + contradicted approaches are recorded, never silently retried
+        for (const c of calls) {
+          const sig = deadEndSig(c.name ?? "tool", c.arguments ?? "");
+          // note issued; a matching error result below marks it a dead end
+        }
+      }
+    }
+    // dead-end tracking on failed tool results; recall accounting
+    const tr = m as unknown as { role?: string; isError?: boolean; toolName?: string; toolCallId?: string; content?: unknown };
+    if (m.role === "toolResult") {
+      if (tr.isError) {
+        const sig = deadEndSig(tr.toolName ?? "tool", tr.toolCallId ?? "");
+        state.deadEnds.add(sig);
+        if (state.task) state.task.deadEnds += 1;
+      }
+      if (tr.toolName === "golden_recall" && state.task) state.task.recalled += 1;
+    }
     const promptTok = m.role === "assistant" && m.usage
       ? (m.usage.input ?? 0) + (m.usage.cacheRead ?? 0) + (m.usage.cacheWrite ?? 0) : 0;
     if (promptTok > 0) {
@@ -840,6 +897,88 @@ export default function platonicContextExtension(pi: ExtensionAPI): void {
       }
       const status = `golden_compact [${entry.seq}] ${mode}: ${entry.facts?.length ?? 0} fact(s), ${Object.keys(entry.payloads ?? {}).length} payload(s). ${note}`.trim();
       return { content: [{ type: "text", text: status }], details: { ok: true, seq: entry.seq, mode } } as never;
+    },
+  });
+
+  pi.registerTool({
+    name: "golden_task_start",
+    label: "Start a per-task accounting span",
+    description: "Begin a task; per-task context accounting starts. Returns taskId.",
+    parameters: Type.Object({ taskId: Type.String(), goal: Type.Optional(Type.String()) }),
+    async execute(_id, params) {
+      state.task = emptyTask(String(params.taskId), String(params.goal ?? ""), Date.now());
+      return { content: [{ type: "text", text: `golden_task_start ${state.task.taskId}` }], details: { ok: true } } as never;
+    },
+  });
+
+  pi.registerTool({
+    name: "golden_task_end",
+    label: "End a task; stage out task context, keep only its card",
+    description: "Finish the current task. Optionally return a coherent gated card (dense [stamp] line + refs). Task accounting is finalized; task-scoped context is staged out; only pinned + card carry forward; ledger appended to golden.tasks.jsonl.",
+    parameters: Type.Object({
+      status: Type.Optional(Type.Union([Type.Literal("done"), Type.Literal("failed")])),
+      text: Type.Optional(Type.String({ description: "one coherent durable card for what was accomplished/learned" })),
+    }),
+    async execute(_id, params) {
+      if (!state.task) return { content: [{ type: "text", text: "golden_task_end: no active task" }], details: { ok: false } } as never;
+      const status = params.status === "failed" ? "failed" : "done";
+      let result: GoldenFact | undefined;
+      if (params.text && params.text.trim().length >= 12) {
+        const parsed = parseSummaryFacts(`[${status === "done" ? "fact" : "conflict"}] ${params.text.trim()}`, Date.now());
+        if (parsed.ok) result = { ...parsed.facts[0], source: { ...(parsed.facts[0].source ?? {}), ...(state.task?.taskId ? {} : {}) } };
+      }
+      const { task, summary } = endTask(state.task, result, status, Date.now());
+      // append to golden.tasks.jsonl + a task-end boundary in the golden store
+      try {
+        const store = currentStorePath();
+        appendFileSync(join(dirname(store), "golden.tasks.jsonl"), `${JSON.stringify(task)}\n`, "utf8");
+      } catch { /* best-effort */ }
+      await commitEntry({
+        seq: state.seq++, ts: Date.now(), kind: "record", text: summary, spend: [],
+        facts: result ? [{ ...result, source: { ...(result.source ?? {}), memory: true } }] : [],
+        gate: { allow: true, score: 1, k: state.pcfg.alignmentK, reasons: ["task-end"], kind: "task-end" } as never,
+      });
+      state.task = undefined; // clear task context; pinned + card carry forward
+      return { content: [{ type: "text", text: summary }], details: { ok: true, task } } as never;
+    },
+  });
+
+  pi.registerTool({
+    name: "golden_subagent_return",
+    label: "Return a coherent gated card from a subagent",
+    description: "A subagent returns one coherent dense card ([stamp] + absolute text + refs + #ids). A return-gate validates it before parent stages it out; verbatim payloads stay off-wire. Mark conflict/open/superseded; don't drop dead-ends.",
+    parameters: Type.Object({
+      text: Type.String({ description: "one coherent dense [fact]/[open]/[conflict]/[superseded] card" }),
+      subagent: Type.Optional(Type.String()),
+    }),
+    async execute(_id, params) {
+      const sub = params.subagent ? String(params.subagent) : undefined;
+      const parsed = parseSummaryFacts(String(params.text ?? ""), Date.now());
+      const transcript = extractTranscriptFacts([], 0);
+      const gate = subagentReturnGate(parsed, transcript, state.pcfg);
+      if (!gate.allow) {
+        return { content: [{ type: "text", text: `subagent card blocked: ${gate.reasons.join("; ").slice(0, 200)}` }], details: { ok: false, reasons: gate.reasons } } as never;
+      }
+      const fact = { ...parsed.facts[0], source: { ...(parsed.facts[0].source ?? {}), subagent: sub } };
+      await commitEntry({
+        seq: state.seq++, ts: Date.now(), kind: "record", text: fact.text, spend: [],
+        facts: [fact], gate: { allow: true, score: gate.alignment.score, k: state.pcfg.alignmentK, reasons: [], ...(sub ? { subagent: sub } : {}) } as never,
+      });
+      return { content: [{ type: "text", text: `subagent card staged in: ${fact.id}` }], details: { ok: true, id: fact.id } } as never;
+    },
+  });
+
+  pi.registerCommand("golden-task-status", {
+    description: "Per-task context accounting for the current/last task",
+    handler: async (_args, ctx) => {
+      const t = state.task;
+      if (!t) { report(ctx, "golden-task-status", "no active task (golden_task_start …)"); return; }
+      report(ctx, "golden-task-status", [
+        `task ${t.taskId} ${t.status}${t.parent ? ` (parent ${t.parent})` : ""}: ${t.goal}`,
+        `turns=${t.turns} toolCalls=${t.toolCalls} tokens in=${t.tokensIn}/out=${t.tokensOut}/cached=${t.cachedTokens}`,
+        `facts=${t.factsCreated} cards=${t.cardsReturned} payloads=${t.payloadsStored}/${t.payloadBytes}B checkpoints=${t.checkpoints}`,
+        `evicted=${t.evicted} recalled=${t.recalled} deadEnds=${t.deadEnds} deletionReasons=${JSON.stringify(t.deletionReasons)}`,
+      ].join("\n"));
     },
   });
 

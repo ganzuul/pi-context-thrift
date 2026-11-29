@@ -158,7 +158,7 @@ const cfg = P.parsePlatonicConfig({ alignmentK: 2, minAlignment: 0.3 });
   const rAllow = P.applyPlatonicEjection(mkMsg(1), { tailKeepToolResults: 0, recentThinkingKeep: 0 }, new Set(), allowed, facts);
   const rBlock = P.applyPlatonicEjection(mkMsg(1), { tailKeepToolResults: 0 }, new Set(), blocked, facts);
   check("ejection: allowed band collapses output", rAllow.ejected === 1 && rAllow.messages[0].content[0].text.startsWith("[golden]"));
-  check("ejection: simplified out-guide handle with one recall key", /\[golden\] bash #t1 ejected; golden_recall\('t1'\)/.test(rAllow.messages[0].content[0].text));
+  check("ejection: out-guide handle with deletion reason + recall key", /\[golden\] bash #t1 removed · reason=transported/.test(rAllow.messages[0].content[0].text) && /golden_recall\('t1'\)/.test(rAllow.messages[0].content[0].text));
   check("ejection: handle ref is resolvable via payload index", P.recallPayload([{ seq: 0, ts: 0, kind: "checkpoint", text: "", spend: [], payloads }], "t1") === "BUILD OK");
   check("ejection: allowed band strips reasoning", rAllow.reasoningStripped === 1);
   check("ejection: BLOCKED band leaves everything verbatim (no discontinuity)", rBlock.ejected === 0 && rBlock.reasoningStripped === 0 && rBlock.messages[0].content[0].text === "BUILD OK");
@@ -309,6 +309,26 @@ const cfg = P.parsePlatonicConfig({ alignmentK: 2, minAlignment: 0.3 });
   check("scaffolding includes loop-catch + memory consolidation + no-reverify",
     /loop_break/.test(rendered) && /consolidate pinned memories/.test(rendered) && /do not re-verify/.test(rendered));
   check("scaffolding does not break strict prefix growth", P.renderPlatonic(factsAll, P.parsePlatonicConfig({})).startsWith(P.renderPlatonic(factsAll.slice(0,1), P.parsePlatonicConfig({})).split("- F1")[0]));
+}
+
+// ---- gated subagent return + deletionReason + dead-end + per-task accounting (v4) ----
+{
+  check("DeletionReason handle: reason + supersededBy + recall",
+    /reason=superseded/.test(P.formatRecallHandle("bash","t1",[],0,0,"superseded","F9")) &&
+    /supersededBy=F9/.test(P.formatRecallHandle("bash","t1",[],0,0,"superseded","F9")) &&
+    /golden_recall\('t1'\)/.test(P.formatRecallHandle("bash","t1",[],0,0,"superseded","F9")));
+  // subagentReturnGate reuses compactionGate on a coherent card
+  const card = P.parseSummaryFacts("[fact] bash #t1: make passed cleanly with 20 warnings", 1);
+  check("subagentReturnGate allows a coherent gated card", P.subagentReturnGate(card, { facts: [], payloads: {}, toolIds: [], userTexts: [], replyTexts: [] }, cfg).allow);
+  check("subagentReturnGate blocks an invalid card", !P.subagentReturnGate({ ok: false, facts: [], reason: "empty summary" }, { facts: [], payloads: {}, toolIds: [], userTexts: [], replyTexts: [] }, cfg).allow);
+  // dead-end
+  const dead = new Set([P.deadEndSig("read", { path: "/x" })]);
+  check("isDeadEnd + deadEndSig", P.isDeadEnd(dead, P.deadEndSig("read", { path: "/x" })) && !P.isDeadEnd(dead, P.deadEndSig("read", { path: "/y" })));
+  // per-task accounting + endTask
+  const t0 = P.emptyTask("task-1", "do a thing", 100);
+  t0.turns = 3; t0.toolCalls = 5; t0.tokensIn = 1000; t0.tokensOut = 200; t0.factsCreated = 4; t0.evicted = 2; t0.deadEnds = 1;
+  const ended = P.endTask(t0, card.facts[0], "done", 200);
+  check("endTask finalizes + summarizes accounting", /task task-1 done/.test(ended.summary) && /tokens in=1000/.test(ended.summary) && ended.task.status === "done" && ended.task.endedTs === 200);
 }
 
 // ---- emergency / overflow fold (a different operator from the knowledge gate) ----

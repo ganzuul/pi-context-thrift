@@ -79,7 +79,7 @@ own `compaction.enabled`.)
 ## Platonic mode
 
 `kind`(evidence/decision/entity/chatter) + `stamp` + `drawer`. Four stamps; `[fact]`
-preserved. Handle `[golden] bash #a1b2c3d4 ejected; golden_recall('a1b2c3d4')`.
+preserved. Handle `[golden] bash #a1b2c3d4 removed · reason=transported; golden_recall('a1b2c3d4')`.
 `<golden>` = durable facts + out-guide + `<problem-solving>`; emergency raw collapsed.
 
 | env | effect |
@@ -93,9 +93,25 @@ preserved. Handle `[golden] bash #a1b2c3d4 ejected; golden_recall('a1b2c3d4')`.
 `evictionMode`"pressure" `minLeaseValue`0.35 `valueGamma`1.0 `idleOccupancyTarget`0.7
 `recentThinkingKeep`2 `recentOutputKeep`1 `emergencyOutputKeep`2 `memoryKeep`20.
 
-**Commands/tools**: `/golden-status`, `/golden-render`, `/golden-alignment`,
-`/golden-commit`, `/golden-eject`, `/golden-undo`, `golden_recall`,
-`golden_remember`, `golden_compact`.
+**Commands/tools**: `/golden-status`, `/golden-render`, `/golden-alignment`, `/golden-commit`,
+`/golden-eject`, `/golden-undo`, `/golden-task-status`, `golden_recall`, `golden_remember`,
+`golden_compact`, `golden_subagent_return`, `golden_task_start`, `golden_task_end`.
+
+## Subagents, dead-ends, per-task
+
+- **Gated card-returning subagents.** Child runs isolated (own per-session store); at the boundary
+  `subagentReturnGate` (= `compactionGate`) requires a coherent dense card + verbatim off-wire
+  payload + no self-cert + alignment; `golden_subagent_return`; `source.subagent`. Blocks staging
+  out; never silently drops `[open]`/`[conflict]`. (pi-native subagent hook not claimed.)
+- **Deletion reason.** `[golden] … removed · reason=<…> · supersededBy=… ; golden_recall`. 
+  `transported|consumed|superseded|digested|emergency|uncertified|archived`. `uncertified`=kept.
+- **Dead-ends.** failed tool calls + `[conflict]`/`[superseded]`/`[open]` recorded; `isDeadEnd`;
+  `<loop-catch>` re-entry note; don't silently retry; `<problem-solving>`.
+- **Per-task accounting + clear.** `golden_task_start`, `golden_task_end`, `/golden-task-status`;
+  `TaskRecord` (turns/toolCalls/tokensIn/out/cached/facts/cards/payloads/checkpoints/evicted/
+  recalled/deadEnds/deletionReasons); append-only `golden.tasks.jsonl`. `endTask` →
+  **TASK-FINISHING**: gated card; `task-end`; stage out task-scoped context; only pinned + card +
+  reason carry forward; reset task state.
 
 ## Milestone
 
@@ -160,7 +176,7 @@ rescue; no unbounded render. See `FINDINGS.md`, `PATHS-NOT-TAKEN.md`.
 ## Tests
 
 ```sh
-node test/platonic.mjs    # 148
+node test/platonic.mjs    # 157
 node test/run.mjs         # 191 legacy
 node test/retention.mjs   # Level-A retention
 ./test/scope-e2e.sh  ./test/replay.sh  node test/loader-probe.mjs <dir>  ./run-golden-context.sh

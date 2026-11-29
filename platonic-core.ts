@@ -38,6 +38,9 @@ export type Stamp = "fact" | "open" | "conflict" | "superseded";
 export type Drawer = "who" | "what" | "when";
 
 export const FACT_KINDS: readonly FactKind[] = ["evidence", "decision", "entity", "chatter"];
+export type DeletionReason =
+  "transported" | "consumed" | "superseded" | "digested" | "emergency" | "uncertified" | "archived";
+
 export const STAMPS: readonly Stamp[] = ["fact", "open", "conflict", "superseded"];
 export const DRAWERS: readonly Drawer[] = ["who", "what", "when"];
 
@@ -54,7 +57,11 @@ export interface GoldenFact {
   text: string;
   /** Common coordinate system across views: tool ids, paths, other fact ids. */
   refs: string[];
-  source?: { toolId?: string; msgTs?: number; seq?: number; emergency?: boolean; memory?: boolean };
+  source?: { toolId?: string; msgTs?: number; seq?: number; emergency?: boolean; memory?: boolean; subagent?: string };
+  /** v0.4+ why this tenant was removed (handle + audit). */
+  deletionReason?: DeletionReason;
+  /** v0.4+ id of the replacement fact when superseded. */
+  supersededBy?: string;
   ts: number;
 }
 
@@ -615,7 +622,9 @@ const PROBLEM_SOLVING =
   "Name the deliverable and definition of done. Producing output beats another re-verification. " +
   "<context-status>, <golden>, <problem-solving>, <loop_break/> and the loop-catch hook are NOT outputs and never finish a turn. " +
   "If you are repeating without progress, produce output or emit `<loop_break/>` once; the hook reinforces it. " +
-  "If the task is not done, consolidate pinned memories: merge duplicates, drop stale/process-state, keep only durable facts.\n" +
+  "If the task is not done, consolidate pinned memories: merge duplicates, drop stale/process-state, keep only durable facts. " +
+"TASK-FINISHING: end a task with one gated coherent card; task context is staged out; only pinned + the card + a deletion reason carry forward. " +
+"DEAD-ENDS: a [conflict]/[superseded]/[open] or failed attempt is a recorded card with a reason — do not silently return to it; recall it instead.\n" +
   "</problem-solving>";
 
 const STATIC = PREAMBLE + "\n\n" + PROBLEM_SOLVING + "\n";
@@ -725,10 +734,15 @@ function verbatimBytes(m: AnyMessage): number {
 }
 
 /** Handle with a resolvable referent: the tool id and the fact that consumed it. */
-export function formatRecallHandle(toolName: string, toolId: string, facts: GoldenFact[], seq: number, bytes: number): string {
-  // FR-7 simplified out-guide: one key. Metadata (fact id, ckpt, bytes) stays in the audit line.
-  void facts; void seq; void bytes;
-  return `[golden] ${toolName} #${toolId.slice(0, 8)} ejected; golden_recall('${toolId.slice(0, 8)}')`;
+export function formatRecallHandle(
+  toolName: string, toolId: string, facts: GoldenFact[], seq: number, bytes: number,
+  reason: DeletionReason = "transported", supersededBy?: string,
+): string {
+  // FR-7 + deletion-reason: what happened + why + where it went + how to recover.
+  void facts; void bytes;
+  const sup = supersededBy ? ` · supersededBy=${supersededBy}` : "";
+  const ckpt = seq ? ` · ckpt ${seq}` : "";
+  return `[golden] ${toolName} #${toolId.slice(0, 8)} removed · reason=${reason}${sup}${ckpt}; golden_recall('${toolId.slice(0, 8)}')`;
 }
 
 /**
@@ -790,8 +804,8 @@ export function applyPlatonicEjection(
       changed = true;
       ejected += 1;
       if (facts.some((f) => f.refs.includes(id) || f.source?.toolId === id)) factRefs += 1;
-      const handle = formatRecallHandle(tr.toolName ?? "tool", id, facts, band?.seq ?? 0, verbatimBytes(m));
-      return { ...m, content: [{ type: "text", text: handle }, ...imgs] } as AnyMessage;
+      const handle = formatRecallHandle(tr.toolName ?? "tool", id, facts, band?.seq ?? 0, verbatimBytes(m), covered ? "transported" : "consumed");
+      return { ...m, content: [{ type: "text", text: handle }, ...imgs], deletionReason: covered ? "transported" : "consumed" } as AnyMessage;
     }
 
     if (m.role === "assistant" && band?.allow === true && !protectedThinkingIdx.has(i)) {
@@ -813,6 +827,84 @@ export function applyPlatonicEjection(
 /** T(T(C)) = T(C): a second pass over an already-platonic store adds no facts. */
 export function factsFingerprint(facts: GoldenFact[]): string {
   return [...new Set(facts.map((f) => f.id))].sort().join("|");
+}
+
+// ---------------------------------------------------------------------------
+// Subagent return gate (v4) — gate a coherent card before staging out
+// ---------------------------------------------------------------------------
+
+/**
+ * Same invariant as `compactionGate`, applied to a subagent's RETURN. The subagent's
+ * whole working context is staged out; parent receives a gated, coherent CARD. Blocks
+ * staging if invalid summary / missing verbatim payload / failed alignment / not certified.
+ * A `[conflict]`/`[open]`/`[superseded]` card must be explicitly tagged, not silently
+ * dropped; `[open]` counts as influence, not progress.
+ */
+export function subagentReturnGate(card: ValidationResult, transcript: Extracted, cfg: PlatonicConfig): GateResult {
+  return compactionGate({ transcript, summary: card, cfg });
+}
+
+/** Was this signature already a recorded dead-end? (failed tool call / contradiction / [conflict]/[superseded]). */
+export function isDeadEnd(deadEnds: Set<string>, sig: string): boolean { return deadEnds.has(sig); }
+
+/** Signature for re-entry blocking: tool + normalized args, or claim id. */
+export function deadEndSig(name: string, argsOrText: unknown): string {
+  let s: string;
+  try { s = typeof argsOrText === "string" ? argsOrText : JSON.stringify(argsOrText); } catch { s = String(argsOrText); }
+  return `${name}::${s.replace(/\s+/g, " ").trim().slice(0, 200)}`;
+}
+
+// ---------------------------------------------------------------------------
+// Per-task accounting + boundary (v4)
+// ---------------------------------------------------------------------------
+
+export interface TaskRecord {
+  taskId: string;
+  parent?: string;
+  goal: string;
+  startedTs: number;
+  endedTs?: number;
+  turns: number;
+  toolCalls: number;
+  tokensIn: number;
+  tokensOut: number;
+  cachedTokens: number;
+  estTokensAdded: number;
+  factsCreated: number;
+  cardsReturned: number;
+  payloadsStored: number;
+  payloadBytes: number;
+  checkpoints: number;
+  evicted: number;
+  recalled: number;
+  deadEnds: number;
+  deletionReasons: Record<string, number>;
+  status: "running" | "done" | "failed";
+  result?: GoldenFact;
+}
+
+export function emptyTask(taskId: string, goal: string, ts: number, parent?: string): TaskRecord {
+  return {
+    taskId, parent, goal, startedTs: ts,
+    turns: 0, toolCalls: 0, tokensIn: 0, tokensOut: 0, cachedTokens: 0, estTokensAdded: 0,
+    factsCreated: 0, cardsReturned: 0, payloadsStored: 0, payloadBytes: 0, checkpoints: 0,
+    evicted: 0, recalled: 0, deadEnds: 0, deletionReasons: {}, status: "running",
+  };
+}
+
+/**
+ * TASK-FINISHING. End a task with a gated coherent card; accounting is finalized; a
+ * `kind:"task-end"` boundary is appended; task-scoped context is staged out (not pinned
+ * + cross-task + `[card]` carry forward); ledger is returned for `golden.tasks.jsonl`.
+ */
+export function endTask(task: TaskRecord, result: GoldenFact | undefined, status: "done" | "failed", ts: number): { task: TaskRecord; summary: string } {
+  const ended: TaskRecord = { ...task, endedTs: ts, status, result };
+  const summary =
+    `task ${ended.taskId} ${status}: ${ended.turns} turns, ${ended.toolCalls} tool calls, ` +
+    `tokens in=${ended.tokensIn}/out=${ended.tokensOut}/cached=${ended.cachedTokens}, ` +
+    `facts=${ended.factsCreated}, cards=${ended.cardsReturned}, payloads=${ended.payloadsStored}/${ended.payloadBytes}B, ` +
+    `evicted=${ended.evicted}, recalled=${ended.recalled}, deadEnds=${ended.deadEnds}, checkpoints=${ended.checkpoints}`;
+  return { task: ended, summary };
 }
 
 // ---------------------------------------------------------------------------
