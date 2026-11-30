@@ -18,6 +18,7 @@ const jiti = jitiRequire(join(__dirname, "run.mjs"), {
   cache: false,
   alias: {
     "@earendil-works/pi-coding-agent": join(__dirname, "_pi-stub.mjs"),
+    "@earendil-works/pi-tui": join(__dirname, "_pi-tui-stub.mjs"),
     typebox: join(PI_DIR, "node_modules/typebox/build/index.mjs"),
   },
 });
@@ -443,6 +444,7 @@ const cfg = P.parsePlatonicConfig({ alignmentK: 2, minAlignment: 0.3 });
   process.env.PI_GOLDEN_MODE = "platonic";
   const platonic = harness();
   check("index.ts default mode registers golden_recall", !!platonic.tools.golden_recall);
+  check("platonic mode registers /golden-config dialog", !!platonic.commands["golden-config"]);
   check("index.ts platonic mode registers golden-alignment", !!platonic.commands["golden-alignment"]);
   check("index.ts wires the shared hooks", ["session_start", "before_agent_start", "context", "agent_settled", "session_before_compact"].every((h) => !!platonic.handlers[h]));
   process.env.PI_GOLDEN_MODE = "legacy";

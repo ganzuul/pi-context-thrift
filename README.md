@@ -145,6 +145,7 @@ still intercepts; pi's `reserveTokens` would otherwise decide.)
 | `/golden-alignment` | last gate score + paired facts |
 | `/golden-commit [kind] [spend:ids] <text>` | manual commit |
 | `/golden-eject` | dry-run what would change |
+| `/golden-config` | TUI dialog: edit conditional triggers (buffers, cooldowns, retention, gate, eviction); saves config.json |
 | `/golden-undo [n]` | truncate last N; archive `golden.undone.jsonl`, seq never reused, coverage lifted |
 
 ## Configuration
