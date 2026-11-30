@@ -18,6 +18,7 @@ fidelity rather than assuming it:
   (`refs`, shared ids/paths, `[fact]/[open]/[conflict]/[superseded]`, WHO/WHAT/WHEN), not
   prose bytes. `K(a,b)`, mutual-kNN, null baseline — deterministic, no extra model calls.
 - **Fixed buffers, not %.** Efficient ceiling = window − `workingBufferTokens` (48k on 64k); COMPACT band is the 16k working buffer; EMERGENCY at window − `emergencyFloorTokens` (<4k left) → hardcoded dump + a hindsight note the model writes to itself. One-shot + cooldown.
+- **Two orthogonal axes.** *Space* (`<context-status>`: OK/COMPACT/EMERGENCY) is about how full the window is. *Done-ness* (`<off-ramp-checklist>`: `golden_task_end`) is about whether a phase/operation is complete — a task can finish at 20% or 90%. The off-ramp never triggers on context fullness; EMERGENCY never says "finish."
 - **Two operators.** A gated *knowledge* pass for idle/below-threshold turns, and an
   **emergency fold** at a full window that bypasses the gate but only evicts certified or
   thinking. Knowledge mode *falls through to emergency* when it can't commit (e.g. empty
