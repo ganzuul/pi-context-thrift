@@ -88,6 +88,10 @@ export interface PlatonicConfig {
   compactCooldownMs: number;
   /** Minimum gap between emergency folds (ms) — emergency is one-shot, not per-turn. */
   emergencyCooldownMs: number;
+  /** v4 fixed-buffer: tokens reserved as the compaction working buffer (efficient = window − this). */
+  workingBufferTokens: number;
+  /** v4 fixed-buffer: tokens-left floor; used > window − this ⇒ EMERGENCY. */
+  emergencyFloorTokens: number;
   /** staged retention (v0.4+). */ recentThinkingKeep: number; recentOutputKeep: number; emergencyOutputKeep: number; memoryKeep: number;
   /** v0.4 eviction planner; `off` keeps v0.3 fixed-band behavior. */
   evictionMode: EvictionMode;
@@ -111,6 +115,8 @@ export const DEFAULT_PLATONIC_CONFIG: PlatonicConfig = {
   emergencyEstimateSafety: 2.5,
   compactCooldownMs: 15000,
   emergencyCooldownMs: 60000,
+  workingBufferTokens: 16000,
+  emergencyFloorTokens: 4000,
   recentThinkingKeep: 2, recentOutputKeep: 1, emergencyOutputKeep: 2, memoryKeep: 20,
   evictionMode: "pressure",
   minLeaseValue: 0.35,
@@ -136,6 +142,8 @@ export function parsePlatonicConfig(raw: unknown): PlatonicConfig {
     emergencyEstimateSafety: Math.min(4, Math.max(1, num(o.emergencyEstimateSafety, DEFAULT_PLATONIC_CONFIG.emergencyEstimateSafety))),
     compactCooldownMs: Math.max(0, Math.floor(num(o.compactCooldownMs, DEFAULT_PLATONIC_CONFIG.compactCooldownMs))),
     emergencyCooldownMs: Math.max(0, Math.floor(num(o.emergencyCooldownMs, DEFAULT_PLATONIC_CONFIG.emergencyCooldownMs))),
+    workingBufferTokens: Math.max(0, Math.floor(num(o.workingBufferTokens, DEFAULT_PLATONIC_CONFIG.workingBufferTokens))),
+    emergencyFloorTokens: Math.max(0, Math.floor(num(o.emergencyFloorTokens, DEFAULT_PLATONIC_CONFIG.emergencyFloorTokens))),
     recentThinkingKeep: Math.max(0, Math.floor(num(o.recentThinkingKeep, DEFAULT_PLATONIC_CONFIG.recentThinkingKeep))),
     recentOutputKeep: Math.max(0, Math.floor(num(o.recentOutputKeep, DEFAULT_PLATONIC_CONFIG.recentOutputKeep))),
     emergencyOutputKeep: Math.max(1, Math.floor(num(o.emergencyOutputKeep, DEFAULT_PLATONIC_CONFIG.emergencyOutputKeep))),
@@ -938,6 +946,9 @@ export interface ContextStatusInput {
   rememberTool?: boolean;
   /** Percent of the window at which the note says CRITICAL (default 80). */
   criticalPct?: number;
+  /** v4 fixed-buffer: efficient ceiling + emergency floor (tokens used). */
+  efficientCeiling?: number;
+  emergencyFloor?: number;
 }
 
 /**
@@ -946,6 +957,15 @@ export interface ContextStatusInput {
  * model an explicit decision rule so it can trigger compaction or pin a verified fact
  * instead of re-deriving the same evidence for the tenth time.
  */
+/** Fixed-token bands (v4): efficient ceiling + emergency floor, scaled to the window. */
+export function fixedBands(window: number, cfg: Pick<PlatonicConfig, "workingBufferTokens" | "emergencyFloorTokens">): { efficientCeiling: number; emergencyFloor: number } {
+  const w = window > 0 ? window : 0;
+  return {
+    efficientCeiling: Math.max(0, w - cfg.workingBufferTokens),
+    emergencyFloor: Math.max(0, w - cfg.emergencyFloorTokens),
+  };
+}
+
 export function contextStatusText(s: ContextStatusInput): string {
   // Base the verdict on REAL usage. The emergency trigger deliberately inflates the
   // wire estimate (safety factor) and uses a 50% budget — those numbers belong to a
@@ -957,7 +977,12 @@ export function contextStatusText(s: ContextStatusInput): string {
       : undefined;
   const pct = realPercent !== undefined ? Math.round(realPercent) : (s.window > 0 ? Math.round((s.wireTokens / s.window) * 100) : 0);
   const used = realPercent !== undefined ? `${realPercent.toFixed(0)}%` : s.wireTokens ? `~${s.wireTokens} tok` : "n/a";
-  const critical = s.window > 0 && pct >= (s.criticalPct ?? 80);
+  // v4 fixed-buffer bands take priority over percentages.
+  const usedTok = s.measuredTokens ?? s.wireTokens;
+  const effCeil = s.efficientCeiling;
+  const emFloor = s.emergencyFloor;
+  const critical = emFloor !== undefined ? usedTok >= emFloor : (s.window > 0 && pct >= (s.criticalPct ?? 80));
+  const compacting = effCeil !== undefined ? (usedTok >= effCeil && !critical) : (pct >= 60 && !critical);
   // Name only tools that are ACTIVE in this session. A long-lived session can predate
   // a newly registered tool: its tool list is frozen while telemetry is generated live,
   // which is exactly how the model was told to call a tool it could not see.
@@ -966,13 +991,13 @@ export function contextStatusText(s: ContextStatusInput): string {
   const pin = canRemember ? "pin verified facts with golden_remember" : "record verified facts in your reply";
   const advise = critical
     ? canCompact
-      ? "CRITICAL: call golden_compact(mode=emergency) NOW; stop re-verifying."
-      : `CRITICAL: context is full — keep tool output small, ${pin}; compaction is automatic.`
-    : pct >= 60
+      ? `EMERGENCY (${usedTok}/${s.window} tok, <${s.window - usedTok} left): call golden_compact(mode=emergency) NOW, then write a hindsight note to yourself (golden_remember kind=open) on what to do earlier next time; stop re-verifying.`
+      : `EMERGENCY: context nearly full — keep output small, ${pin}; compaction is automatic.`
+    : compacting
       ? canCompact
-        ? `HIGH: call golden_compact(mode=knowledge), then ${pin}.`
-        : `HIGH: context is filling — ${pin}; compaction is automatic.`
-      : `OK: continue, and ${pin} instead of re-reading them.`;
+        ? `COMPACT (${usedTok}/${s.window} tok): call golden_compact(mode=knowledge), then ${pin}.`
+        : `COMPACT: context filling — ${pin}; compaction is automatic.`
+      : `OK (${usedTok}/${s.window} tok): continue, and ${pin} instead of re-reading them.`;
   return [
     "<context-status harness='telemetry, not a user message and not a turn; it needs no reply; finish the turn on the real task' role='note'>",
     `window=${s.window || "?"} measured=${used} wire≈${s.wireTokens}${s.window ? ` (${pct}%)` : ""} budget≈${s.budgetTokens}`,

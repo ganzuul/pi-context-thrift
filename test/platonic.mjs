@@ -184,17 +184,17 @@ const cfg = P.parsePlatonicConfig({ alignmentK: 2, minAlignment: 0.3 });
   const critical = P.contextStatusText({ ...base, wireTokens: 60000, emergencyActive: true });
   check("telemetry reports window, usage, last checkpoint and off-wire count",
     ok.includes("window=64000") && ok.includes("off-wire=12") && ok.includes("[7] checkpoint"));
-  check("telemetry names the REAL golden_compact tool at high pressure",
-    /HIGH: call golden_compact\(mode=knowledge\)/.test(high));
+  check("telemetry names the REAL golden_compact tool at compact pressure",
+    /COMPACT \(.*\): call golden_compact\(mode=knowledge\)/.test(high));
   check("telemetry names the REAL emergency mode at critical pressure",
-    /CRITICAL: call golden_compact\(mode=emergency\)/.test(critical) && critical.includes("emergency-fold=active"));
+    /EMERGENCY \(.*\): call golden_compact\(mode=emergency\)/.test(critical) && critical.includes("emergency-fold=active"));
   check("telemetry does not push compaction when healthy", !/golden_compact/.test(ok));
   const stale = P.contextStatusText({ ...base, wireTokens: 60000, compactTool: false, rememberTool: false });
   check("telemetry never names a tool absent from a stale session's tool list",
     !/golden_compact/.test(stale) && !/golden_remember/.test(stale) && /compaction is automatic/.test(stale));
   const measuredLow = P.contextStatusText({ ...base, wireTokens: 60000, measuredPercent: 25 });
   check("telemetry trusts measured usage over the inflated emergency estimate",
-    /OK: continue/.test(measuredLow) && !/CRITICAL/.test(measuredLow));
+    /OK \(/.test(measuredLow) && !/EMERGENCY/.test(measuredLow));
   check("telemetry advises pinning verified facts when healthy", /golden_remember/.test(ok));
   check("telemetry is marked as a harness note, not a user instruction", /harness='telemetry, not a user message/.test(ok));
 
@@ -334,6 +334,15 @@ const cfg = P.parsePlatonicConfig({ alignmentK: 2, minAlignment: 0.3 });
 // ---- emergency one-shot + off-ramp checklist (v4) ----
 {
   check("emergencyCooldownMs default 60000", P.parsePlatonicConfig({}).emergencyCooldownMs === 60000);
+  // fixed-buffer bands (not %): 64k -> efficient 48k, emergency 60k
+  const b64 = P.fixedBands(64000, P.parsePlatonicConfig({}));
+  check("fixedBands 64k: efficient=48k emergency=60k", b64.efficientCeiling === 48000 && b64.emergencyFloor === 60000);
+  check("fixed-buffer telemetry: 46k is OK (not COMPACT/EMERGENCY)",
+    /OK \(/.test(P.contextStatusText({ window: 64000, wireTokens: 46000, measuredTokens: 46000, budgetTokens: 0, payloads: 0, emergencyActive: false, efficientCeiling: 48000, emergencyFloor: 60000 })));
+  check("fixed-buffer telemetry: 50k is COMPACT",
+    /COMPACT \(/.test(P.contextStatusText({ window: 64000, wireTokens: 50000, measuredTokens: 50000, budgetTokens: 0, payloads: 0, emergencyActive: false, efficientCeiling: 48000, emergencyFloor: 60000 })));
+  check("fixed-buffer telemetry: 61k is EMERGENCY + hindsight",
+    /EMERGENCY \(/.test(P.contextStatusText({ window: 64000, wireTokens: 61000, measuredTokens: 61000, budgetTokens: 0, payloads: 0, emergencyActive: true, efficientCeiling: 48000, emergencyFloor: 60000 })) && /hindsight/.test(P.contextStatusText({ window: 64000, wireTokens: 61000, measuredTokens: 61000, budgetTokens: 0, payloads: 0, emergencyActive: true, efficientCeiling: 48000, emergencyFloor: 60000 })));
   // minKeep protects at least N recent outputs even at the most aggressive level
   const msgs = [
     { role: "toolResult", toolCallId: "a", toolName: "bash", content: [{ type: "text", text: "A" }], timestamp: 1 },
@@ -680,6 +689,7 @@ const cfg = P.parsePlatonicConfig({ alignmentK: 2, minAlignment: 0.3 });
     const files = stores().filter((f) => f.includes("--tmp-platonic-compact-emergency--"));
     const ck = files.flatMap((f) => fs.readFileSync(f, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)))
       .find((l) => l.kind === "checkpoint");
+    check("emergency note prompts a hindsight note", /HINDSIGHT/.test(res.content[0].text));
     check("emergency tool path stores a gated-as-emergency checkpoint with verbatim payload",
       ck?.gate?.allow === false && ck?.payloads?.e1 === "EMERG OK");
   }
@@ -759,7 +769,7 @@ const cfg = P.parsePlatonicConfig({ alignmentK: 2, minAlignment: 0.3 });
     const ctx = {
       cwd: "/tmp/platonic-overflow-turn",
       ui: { setStatus() {}, setWidget() {}, notify() {} },
-      model: { id: "tiny", provider: "mock", contextWindow: 64000 },
+      model: { id: "tiny", provider: "mock", contextWindow: 24000 }, // fixed bands: floor=20k, 51k chars crosses it
       thinkingLevel: "off", isIdle: () => true,
       modelRegistry: {
         getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "k" }),
@@ -786,8 +796,8 @@ const cfg = P.parsePlatonicConfig({ alignmentK: 2, minAlignment: 0.3 });
     const lines = files.flatMap((f) => fs.readFileSync(f, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)));
     const ck = lines.find((l) => l.kind === "checkpoint");
     check("overflow: full 51k output stored off-wire", ck?.payloads?.big1 === big);
-    check("overflow: wire estimate is under half the 64k window",
-      (result.messages.reduce((s, m) => s + (m.content ?? []).reduce((t, b) => t + (typeof b.text === "string" ? b.text.length : 0), 0), 0)) / 4 < 32000);
+    check("overflow: wire estimate under the 24k window after fold",
+      (result.messages.reduce((s, m) => s + (m.content ?? []).reduce((t, b) => t + (typeof b.text === "string" ? b.text.length : 0), 0), 0)) / 4 < 24000);
     const recall = await tools.golden_recall.execute("x", { id: "big1" }, undefined, undefined, ctx);
     const recallText = recall.content[0].text;
     check("golden_recall returns a clear header and the FULL verbatim body",

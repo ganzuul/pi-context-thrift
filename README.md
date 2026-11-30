@@ -17,6 +17,7 @@ fidelity rather than assuming it:
   (Huh et al. 2024, arXiv:2405.07987v5). We preserve the **kernel / relational structure**
   (`refs`, shared ids/paths, `[fact]/[open]/[conflict]/[superseded]`, WHO/WHAT/WHEN), not
   prose bytes. `K(a,b)`, mutual-kNN, null baseline — deterministic, no extra model calls.
+- **Fixed buffers, not %.** Efficient ceiling = window − `workingBufferTokens` (48k on 64k); COMPACT band is the 16k working buffer; EMERGENCY at window − `emergencyFloorTokens` (<4k left) → hardcoded dump + a hindsight note the model writes to itself. One-shot + cooldown.
 - **Two operators.** A gated *knowledge* pass for idle/below-threshold turns, and an
   **emergency fold** at a full window that bypasses the gate but only evicts certified or
   thinking. Knowledge mode *falls through to emergency* when it can't commit (e.g. empty

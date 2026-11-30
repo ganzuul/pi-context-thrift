@@ -48,6 +48,7 @@ import {
   buildEmergencyFacts,
   compactionGate,
   contextStatusText,
+  fixedBands,
   planEviction,
   noOutputStreak,
   coverageFromPlatonic,
@@ -484,9 +485,11 @@ export default function platonicContextExtension(pi: ExtensionAPI): void {
     const threshold = window
       ? contextPressureThreshold(window, state.cfg.contextFullPct, state.cfg.contextOutputReserveTokens, state.cfg.contextSafetyMarginTokens)
       : Infinity;
-    // Fire well before the provider limit: the anchor-based delta can hide thousands of
-    // tokens when a single oversized tool result lands in the same agent turn.
-    const emergencyBudget = window ? Math.min(threshold, (window * state.pcfg.emergencyBudgetPct) / 100) : Infinity;
+    // v4 FIXED-BUFFER bands (not %): efficient = window − workingBuffer; emergency at
+    // window − emergencyFloor (e.g. 48k / 60k on 64k). The 16k working buffer is the
+    // room compaction uses; <4k left is a hardcoded emergency.
+    const bands = fixedBands(window, state.pcfg);
+    const emergencyBudget = window ? bands.emergencyFloor : Infinity;
     // Emergency is a ONE-SHOT RECOVERY, not a permanent mode. The anchor records a past
     // request (in this project ~50k tokens) and would re-trigger the fold on every
     // subsequent turn — making the agent permanently blind to its own tool outputs.
@@ -502,7 +505,7 @@ export default function platonicContextExtension(pi: ExtensionAPI): void {
     // EMERGENCY IS A ONE-SHOT, not per-turn. rawWire re-triggers it every request (the
     // 236-all-emergency-checkpoint loop). Trigger on MEASURED usage only; cold start uses
     // the conservative estimate once. A cooldown prevents back-to-back folds.
-    const emergencyPressure = measured > 0 ? measured : fullWireTokens;
+    const emergencyPressure = measured > 0 ? measured : fullWireTokens; // cold start conservative once
     const nowMs = Date.now();
     const cooledDown = state.lastEmergencyAt === undefined || (nowMs - state.lastEmergencyAt) >= (state.pcfg.emergencyCooldownMs ?? 60000);
     let emergencyFolded = false;
@@ -600,6 +603,8 @@ export default function platonicContextExtension(pi: ExtensionAPI): void {
       lastKind: last?.kind,
       payloads: Object.keys(payloadsFromEntries(state.entries)).length,
       emergencyActive: emergencyFolded,
+      efficientCeiling: window ? bands.efficientCeiling : undefined,
+      emergencyFloor: window ? bands.emergencyFloor : undefined,
       compactTool: availableTool("golden_compact"),
       rememberTool: availableTool("golden_remember"),
     });
@@ -880,7 +885,7 @@ export default function platonicContextExtension(pi: ExtensionAPI): void {
         const allFacts = [...facts(), ...buildEmergencyFacts(messages, now)];
         const ef = emergencyFold(messages, allFacts, EMERGENCY_LEVELS.length - 1, state.pcfg.emergencyTailResultChars, state.seq);
         entry = await commitCheckpoint(ctx as EvidenceContext, messages, true, "emergency", ef.payloads);
-        note = `emergency fold: ${ef.ejected} result(s) collapsed, ${ef.trimmed} clipped, ${ef.reasoningStripped} reasoning block(s) stripped`;
+        note = `emergency fold: ${ef.ejected} result(s) collapsed, ${ef.trimmed} clipped, ${ef.reasoningStripped} reasoning block(s) stripped. HINDSIGHT: write a golden_remember(kind=open) note on what to do earlier next time to avoid this emergency.`;
       } else {
         entry = await commitCheckpoint(ctx as EvidenceContext, messages, true, "knowledge");
         const g = state.lastGate;
