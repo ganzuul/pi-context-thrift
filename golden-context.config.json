@@ -37,6 +37,7 @@
     "recentThinkingKeep": 2,
     "recentOutputKeep": 1,
     "emergencyOutputKeep": 2,
-    "memoryKeep": 20
+    "memoryKeep": 20,
+    "emergencyCooldownMs": 60000
   }
 }

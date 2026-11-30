@@ -103,6 +103,7 @@ interface State {
   lastCkptStatus?: string;
   lastGate?: GateResult;
   lastCompactAt?: number;
+  lastEmergencyAt?: number;
   lastStatus?: string;
   task?: TaskRecord;
   deadEnds: Set<string>;
@@ -498,12 +499,16 @@ export default function platonicContextExtension(pi: ExtensionAPI): void {
     // current raw wire — NOT the 2.5x-inflated estimate. Otherwise it fires at ~17-20%
     // measured usage (the false-CRITICAL regression), separately from the telemetry fix.
     const measured = state.kvAnchor?.tokens ?? 0;
-    const emergencyPressure = measured > 0
-      ? Math.max(measured, rawWire)
-      : fullWireTokens;   // cold start, no measurement yet → conservative
+    // EMERGENCY IS A ONE-SHOT, not per-turn. rawWire re-triggers it every request (the
+    // 236-all-emergency-checkpoint loop). Trigger on MEASURED usage only; cold start uses
+    // the conservative estimate once. A cooldown prevents back-to-back folds.
+    const emergencyPressure = measured > 0 ? measured : fullWireTokens;
+    const nowMs = Date.now();
+    const cooledDown = state.lastEmergencyAt === undefined || (nowMs - state.lastEmergencyAt) >= (state.pcfg.emergencyCooldownMs ?? 60000);
     let emergencyFolded = false;
-    if (state.cfg.autoCheckpoint && emergencyPressure >= emergencyBudget) {
+    if (state.cfg.autoCheckpoint && emergencyPressure >= emergencyBudget && cooledDown) {
       emergencyFolded = true;
+      state.lastEmergencyAt = nowMs;
       // Budget-based escalation: size the FULL wire (system + folded messages + tools),
       // never the anchor-based delta. A safety factor covers tokenizer variance (code is
       // often ~3 chars/token here, not 4). Escalate levels until the whole request fits.

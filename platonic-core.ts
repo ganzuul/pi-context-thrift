@@ -86,6 +86,8 @@ export interface PlatonicConfig {
   emergencyEstimateSafety: number;
   /** Minimum gap between model-triggered golden_compact calls (ms). */
   compactCooldownMs: number;
+  /** Minimum gap between emergency folds (ms) — emergency is one-shot, not per-turn. */
+  emergencyCooldownMs: number;
   /** staged retention (v0.4+). */ recentThinkingKeep: number; recentOutputKeep: number; emergencyOutputKeep: number; memoryKeep: number;
   /** v0.4 eviction planner; `off` keeps v0.3 fixed-band behavior. */
   evictionMode: EvictionMode;
@@ -108,6 +110,7 @@ export const DEFAULT_PLATONIC_CONFIG: PlatonicConfig = {
   emergencyTailResultChars: 2000,
   emergencyEstimateSafety: 2.5,
   compactCooldownMs: 15000,
+  emergencyCooldownMs: 60000,
   recentThinkingKeep: 2, recentOutputKeep: 1, emergencyOutputKeep: 2, memoryKeep: 20,
   evictionMode: "pressure",
   minLeaseValue: 0.35,
@@ -132,6 +135,7 @@ export function parsePlatonicConfig(raw: unknown): PlatonicConfig {
     emergencyTailResultChars: Math.max(400, Math.floor(num(o.emergencyTailResultChars, DEFAULT_PLATONIC_CONFIG.emergencyTailResultChars))),
     emergencyEstimateSafety: Math.min(4, Math.max(1, num(o.emergencyEstimateSafety, DEFAULT_PLATONIC_CONFIG.emergencyEstimateSafety))),
     compactCooldownMs: Math.max(0, Math.floor(num(o.compactCooldownMs, DEFAULT_PLATONIC_CONFIG.compactCooldownMs))),
+    emergencyCooldownMs: Math.max(0, Math.floor(num(o.emergencyCooldownMs, DEFAULT_PLATONIC_CONFIG.emergencyCooldownMs))),
     recentThinkingKeep: Math.max(0, Math.floor(num(o.recentThinkingKeep, DEFAULT_PLATONIC_CONFIG.recentThinkingKeep))),
     recentOutputKeep: Math.max(0, Math.floor(num(o.recentOutputKeep, DEFAULT_PLATONIC_CONFIG.recentOutputKeep))),
     emergencyOutputKeep: Math.max(1, Math.floor(num(o.emergencyOutputKeep, DEFAULT_PLATONIC_CONFIG.emergencyOutputKeep))),
@@ -623,11 +627,19 @@ const PROBLEM_SOLVING =
   "<context-status>, <golden>, <problem-solving>, <loop_break/> and the loop-catch hook are NOT outputs and never finish a turn. " +
   "If you are repeating without progress, produce output or emit `<loop_break/>` once; the hook reinforces it. " +
   "If the task is not done, consolidate pinned memories: merge duplicates, drop stale/process-state, keep only durable facts. " +
+"OFF-RAMP (finish a phase / the operation): when a phase is complete, call golden_task_end(status=done, text=<one gated card>) — do not keep re-verifying. " +
+"When the whole operation is done, call golden_task_end(status=done) with a final card and stop; a phase is done when its deliverable exists and its checks pass.\n" +
 "TASK-FINISHING: end a task with one gated coherent card; task context is staged out; only pinned + the card + a deletion reason carry forward. " +
 "DEAD-ENDS: a [conflict]/[superseded]/[open] or failed attempt is a recorded card with a reason — do not silently return to it; recall it instead.\n" +
   "</problem-solving>";
 
-const STATIC = PREAMBLE + "\n\n" + PROBLEM_SOLVING + "\n";
+const CHECKLIST =
+  "<off-ramp-checklist>\n" +
+  "Phase done when: deliverable exists AND its checks pass (typecheck/tests/smoke). Then: golden_task_end(status=done, text=<card>).\n" +
+  "Operation done when: all phases done AND final verification passes. Then: golden_task_end(status=done) with a final card; stop.\n" +
+  "Do not re-verify a settled fact; recall it. Do not re-read a removed source; golden_recall it.\n" +
+  "</off-ramp-checklist>";
+const STATIC = PREAMBLE + "\n\n" + PROBLEM_SOLVING + "\n\n" + CHECKLIST + "\n";
 
 /** Fold the oldest facts into one dense digest fact (never lose their coordinates). */
 export function digestFacts(facts: GoldenFact[], ts: number): GoldenFact {
@@ -1206,6 +1218,7 @@ export function emergencyFold(
   maxTailResultChars = 2000,
   seq = 0,
   emergencyOutputKeep = 2,
+  minKeep = 1,
 ): EmergencyResult {
   const level = EMERGENCY_LEVELS[Math.min(Math.max(0, levelIndex), EMERGENCY_LEVELS.length - 1)];
   const payloads: Record<string, string> = {};
@@ -1228,7 +1241,8 @@ export function emergencyFold(
   // re-verification spiral. Only oversized bodies are clipped, never replaced wholesale.
   // Emergency OVERRIDES stage-1 retention; it has its own O_em (default 2).
   const alwaysProtected = new Set<string>();
-  for (let i = Math.max(0, toolIdx.length - emergencyOutputKeep); i < toolIdx.length; i++) {
+  const keepN = Math.max(emergencyOutputKeep, minKeep);
+  for (let i = Math.max(0, toolIdx.length - keepN); i < toolIdx.length; i++) {
     const id = (messages[toolIdx[i]] as AnyMessage & { toolCallId?: string }).toolCallId;
     if (id) alwaysProtected.add(id);
   }

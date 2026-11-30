@@ -331,6 +331,22 @@ const cfg = P.parsePlatonicConfig({ alignmentK: 2, minAlignment: 0.3 });
   check("endTask finalizes + summarizes accounting", /task task-1 done/.test(ended.summary) && /tokens in=1000/.test(ended.summary) && ended.task.status === "done" && ended.task.endedTs === 200);
 }
 
+// ---- emergency one-shot + off-ramp checklist (v4) ----
+{
+  check("emergencyCooldownMs default 60000", P.parsePlatonicConfig({}).emergencyCooldownMs === 60000);
+  // minKeep protects at least N recent outputs even at the most aggressive level
+  const msgs = [
+    { role: "toolResult", toolCallId: "a", toolName: "bash", content: [{ type: "text", text: "A" }], timestamp: 1 },
+    { role: "toolResult", toolCallId: "b", toolName: "bash", content: [{ type: "text", text: "B" }], timestamp: 2 },
+    { role: "toolResult", toolCallId: "c", toolName: "bash", content: [{ type: "text", text: "C" }], timestamp: 3 },
+  ];
+  const f = P.emergencyFold(msgs, [], 2, 2000, 0, 1);
+  check("emergency minKeep keeps >=1 recent output", f.messages[2].content[0].text === "C");
+  const r = P.renderPlatonic([{ id: "F1", kind: "decision", text: "x", refs: [], ts: 1 }], P.parsePlatonicConfig({}));
+  check("<off-ramp-checklist> in golden + golden_task_end + phase/operation done",
+    r.includes("<off-ramp-checklist>") && r.includes("golden_task_end") && r.includes("Operation done when"));
+}
+
 // ---- emergency / overflow fold (a different operator from the knowledge gate) ----
 {
   const msgs = [
