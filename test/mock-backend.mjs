@@ -2,7 +2,8 @@
 // with NO GPU and NO shared llama-swap model.
 //
 // It exists to answer two questions that were impossible to answer on the live stack:
-//   1. Does pi really offer our `commit_decision` tool, and does the extension load in real pi?
+//   1. Does pi really offer the platonic tools (`golden_recall`/`golden_remember`/`golden_compact`),
+//      and does the extension load in real pi?
 //   2. Does pi's own small-context-window / compaction behavior hang — independent of any plugin?
 //
 // It mimics beellama/Strata accounting honestly: prompt_tokens is derived from the actual
@@ -15,7 +16,7 @@
 //   MOCK_LOG      file to append one JSON line per request (default /tmp/pi-mock-requests.jsonl)
 //   MOCK_HANG_AT  if set and prompt_tokens > it, the server NEVER finishes the response
 //                 (simulates an engine with no free KV: reproduces the "1 token + length" stall)
-//   MOCK_TOOLCALL turn index (1-based) at which the model emits a commit_decision tool call; -1 = never
+//   MOCK_TOOLCALL turn index (1-based) at which the model emits a golden_remember tool call; -1 = never
 //
 // Every request is dumped with: tools[] names, prompt_tokens, cached_tokens, and a leading-byte
 // hash so prefix stability across turns can be diffed (Gate A on genuine pi payloads).
@@ -171,7 +172,7 @@ const server = createServer((req, res) => {
     }
 
     // Declared first: `wantsBash` defers to it (a commit turn must not be consumed by the loop).
-    const wantsTool = TOOLCALL_TURN > 0 && turn === TOOLCALL_TURN && rec.tools.includes("commit_decision");
+    const wantsTool = TOOLCALL_TURN > 0 && turn === TOOLCALL_TURN && rec.tools.includes("golden_remember");
     const wantsBash = !wantsTool && LOOPCALLS > 0 && turn <= LOOPCALLS && rec.tools.includes("bash");
     if (wantsBash) {
       sse(res, chunk({ choices: [{ index: 0, delta: { role: "assistant", reasoning_content: `planning round ${turn}.` }, finish_reason: null }] }));
@@ -190,24 +191,16 @@ const server = createServer((req, res) => {
     }
 
     if (wantsTool) {
-      // Spend the most recent real tool call id in the transcript, so golden-context's `context`
-      // hook has something to actually eject on the NEXT request (the DISTILL path).
-      const ids = [];
-      for (const m of messages) {
-        if (m?.role === "assistant" && Array.isArray(m.tool_calls)) {
-          for (const tc of m.tool_calls) if (tc?.id) ids.push(tc.id);
-        }
-      }
-      sse(res, chunk({ choices: [{ index: 0, delta: { role: "assistant", reasoning_content: "I should commit a decision." }, finish_reason: null }] }));
+      // Pin a durable fact through the live tool. This is the single-path equivalent of the
+      // old commit_decision probe: it proves the tool is offered and lands in the store.
+      sse(res, chunk({ choices: [{ index: 0, delta: { role: "assistant", reasoning_content: "I should pin a durable fact." }, finish_reason: null }] }));
       const args = JSON.stringify({
-        decision: "distill",
-        text: process.env.MOCK_COMMIT_TEXT || "Mock hindsight line for offline verification of DISTILL ejection.",
-        spendToolCallIds: ids,
+        text: process.env.MOCK_REMEMBER_TEXT || "Mock durable fact for offline verification of the platonic store.",
       });
       sse(res, chunk({
         choices: [{
           index: 0,
-          delta: { tool_calls: [{ index: 0, id: "call_mock_1", type: "function", function: { name: "commit_decision", arguments: args } }] },
+          delta: { tool_calls: [{ index: 0, id: "call_mock_1", type: "function", function: { name: "golden_remember", arguments: args } }] },
           finish_reason: null,
         }],
       }));

@@ -42,7 +42,6 @@ export type DeletionReason =
   "transported" | "consumed" | "superseded" | "digested" | "emergency" | "uncertified" | "archived";
 
 export const STAMPS: readonly Stamp[] = ["fact", "open", "conflict", "superseded"];
-export const DRAWERS: readonly Drawer[] = ["who", "what", "when"];
 
 /** A single durable claim in the platonic task model. */
 export interface GoldenFact {
@@ -74,14 +73,14 @@ export interface PlatonicConfig {
   minAlignment: number;
   /** v0.4 signal-above-null: score − nullScore must clear this margin (§5.5). */
   minAlignmentMargin: number;
-  /** Minimum number of tagged summary lines for the summary to be valid. */
-  summaryMinLines: number;
   /** Soft cap on rendered fact lines (oldest facts fold into a digest). */
   maxFactLines: number;
   /** A summary line longer than this is treated as transcript replay, not dense fact. */
   maxFactLineChars: number;
-  /** Emergency fold fires at this % of the window — well before the provider limit. */
-  emergencyBudgetPct: number;
+  /** Refs rendered per normal fact line; hidden refs cannot certify eviction. */
+  maxFactRefs: number;
+  /** Refs rendered on the digest line; hidden refs cannot certify eviction. */
+  maxDigestRefs: number;
   /** Even a protected tail result is truncated to this many chars in an emergency. */
   emergencyTailResultChars: number;
   /** Safety multiplier on the chars/4 estimate: code on llama.cpp counts ~2.5–3 chars/token. */
@@ -95,6 +94,8 @@ export interface PlatonicConfig {
   /** v4 fixed-buffer: tokens-left floor; used > window − this ⇒ EMERGENCY. */
   emergencyFloorTokens: number;
   /** staged retention (v0.4+). */ recentThinkingKeep: number; recentOutputKeep: number; emergencyOutputKeep: number; memoryKeep: number;
+  /** v4 low-priority notes kept at the end of the render (newest first). */
+  noteKeep: number;
   /** v0.4 eviction planner; `off` keeps v0.3 fixed-band behavior. */
   evictionMode: EvictionMode;
   /** v0.4 θ₀ in θ(p)=θ₀(1+γp²). */
@@ -109,10 +110,10 @@ export const DEFAULT_PLATONIC_CONFIG: PlatonicConfig = {
   alignmentK: 3,
   minAlignment: 0.5,
   minAlignmentMargin: 0.15,
-  summaryMinLines: 1,
   maxFactLines: 60,
   maxFactLineChars: 300,
-  emergencyBudgetPct: 50,
+  maxFactRefs: 6,
+  maxDigestRefs: 6,
   emergencyTailResultChars: 2000,
   emergencyEstimateSafety: 2.5,
   compactCooldownMs: 15000,
@@ -120,6 +121,7 @@ export const DEFAULT_PLATONIC_CONFIG: PlatonicConfig = {
   workingBufferTokens: 16000,
   emergencyFloorTokens: 4000,
   recentThinkingKeep: 2, recentOutputKeep: 1, emergencyOutputKeep: 2, memoryKeep: 20,
+  noteKeep: 8,
   evictionMode: "pressure",
   minLeaseValue: 0.35,
   valueGamma: 1.0,
@@ -136,10 +138,10 @@ export function parsePlatonicConfig(raw: unknown): PlatonicConfig {
     alignmentK: Math.max(1, Math.floor(num(o.alignmentK, DEFAULT_PLATONIC_CONFIG.alignmentK))),
     minAlignment: Math.min(1, Math.max(0, num(o.minAlignment, DEFAULT_PLATONIC_CONFIG.minAlignment))),
     minAlignmentMargin: Math.min(1, Math.max(0, num(o.minAlignmentMargin, DEFAULT_PLATONIC_CONFIG.minAlignmentMargin))),
-    summaryMinLines: Math.max(1, Math.floor(num(o.summaryMinLines, DEFAULT_PLATONIC_CONFIG.summaryMinLines))),
     maxFactLines: Math.max(2, Math.floor(num(o.maxFactLines, DEFAULT_PLATONIC_CONFIG.maxFactLines))),
     maxFactLineChars: Math.max(120, Math.floor(num(o.maxFactLineChars, DEFAULT_PLATONIC_CONFIG.maxFactLineChars))),
-    emergencyBudgetPct: Math.min(90, Math.max(20, num(o.emergencyBudgetPct, DEFAULT_PLATONIC_CONFIG.emergencyBudgetPct))),
+    maxFactRefs: Math.max(1, Math.floor(num(o.maxFactRefs, DEFAULT_PLATONIC_CONFIG.maxFactRefs))),
+    maxDigestRefs: Math.max(1, Math.floor(num(o.maxDigestRefs, DEFAULT_PLATONIC_CONFIG.maxDigestRefs))),
     emergencyTailResultChars: Math.max(400, Math.floor(num(o.emergencyTailResultChars, DEFAULT_PLATONIC_CONFIG.emergencyTailResultChars))),
     emergencyEstimateSafety: Math.min(4, Math.max(1, num(o.emergencyEstimateSafety, DEFAULT_PLATONIC_CONFIG.emergencyEstimateSafety))),
     compactCooldownMs: Math.max(0, Math.floor(num(o.compactCooldownMs, DEFAULT_PLATONIC_CONFIG.compactCooldownMs))),
@@ -238,7 +240,7 @@ function nearest(facts: GoldenFact[], query: GoldenFact, k: number): GoldenFact[
 }
 
 /** Two facts are the same datapoint observed in different views if they share a coordinate. */
-export function sameDatapoint(a: GoldenFact, b: GoldenFact): boolean {
+function sameDatapoint(a: GoldenFact, b: GoldenFact): boolean {
   if (a.id === b.id) return true;
   if (!a.refs.length || !b.refs.length) return false;
   const as = new Set(a.refs);
@@ -604,9 +606,16 @@ export function citedToolIds(
   return { cited, uncited };
 }
 
-/** v0.4 FR-3 reconciliation: is `id` certified (rendered card + off-wire payload, no self-only)? */
-export function isCertified(id: string, facts: GoldenFact[], payloads: Record<string, string>): boolean {
+/** v0.4 FR-3 reconciliation: is `id` certified (rendered card + off-wire payload, no self-only)?
+ *  When `visibleRefs` is supplied, only refs actually visible on the wire can certify. */
+export function isCertified(
+  id: string,
+  facts: GoldenFact[],
+  payloads: Record<string, string>,
+  visibleRefs?: ReadonlySet<string>,
+): boolean {
   if (!payloads[id]) return false;
+  if (visibleRefs && !visibleRefs.has(id)) return false;
   return facts.some((f) => f.refs.includes(id)) && !facts.some((f) => f.source?.toolId === id && f.refs.length === 1);
 }
 
@@ -670,17 +679,49 @@ function factLabel(f: GoldenFact): string {
 }
 
 /**
- * Render the facts as an append-only system section. Stable prefix: committed fact lines
- * never change. Overflow folds the OLDEST lines into a digest appended at the END, so the
- * prefix survives and coverage never oscillates between "folded" and "verbatim".
+ * WP0: one render pass, with enough provenance to attribute cache hits/misses to the
+ * exact bytes and fact set that were sent. `text` is byte-identical to the historic
+ * `renderPlatonic` output; the metadata is additive and does not affect the wire.
  */
-export function renderPlatonic(facts: GoldenFact[], cfg: PlatonicConfig): string {
-  if (facts.length === 0) return "";
+export interface RenderView {
+  text: string;
+  bytes: number;
+  /** durable facts rendered as normal fact lines. */
+  renderedIds: string[];
+  /** facts whose text was folded into the digest (current renderer's input set). */
+  digestIds: string[];
+  /** low-priority notes rendered in the note block. */
+  noteIds: string[];
+  /** emergency tool-output facts represented by the single pointer line. */
+  rawIds: string[];
+  /** facts not rendered, digested, noted, or pointer-covered. */
+  droppedIds: string[];
+  /** refs actually visible in rendered fact/digest lines; the only refs that certify. */
+  visibleRefs: string[];
+  renderHash: string;
+}
+
+function renderHash(text: string): string {
+  // Short content-addressed key for the sidecar; not a security boundary.
+  let h1 = 0x811c9dc5, h2 = 0x1000193;
+  for (let i = 0; i < text.length; i++) {
+    const c = text.charCodeAt(i);
+    h1 = Math.imul(h1 ^ c, 0x01000193) >>> 0;
+    h2 = Math.imul(h2 ^ c, 0x85ebca6b) >>> 0;
+  }
+  return h1.toString(16).padStart(8, "0") + h2.toString(16).padStart(8, "0");
+}
+
+export function renderPlatonicView(facts: GoldenFact[], cfg: PlatonicConfig): RenderView {
+  if (facts.length === 0) {
+    return { text: "", bytes: 0, renderedIds: [], digestIds: [], noteIds: [], rawIds: [], droppedIds: [], visibleRefs: [], renderHash: renderHash("") };
+  }
   // Emergency facts are raw tool-output excerpts. Rendering them as "durable decisions"
   // drowns the model in noise and destroys the point of the task model. Collapse them
   // into one pointer line instead; the full bodies stay in the off-wire payload index.
   const durable = facts.filter((f) => f.source?.emergency !== true);
   const raw = facts.filter((f) => f.source?.emergency === true);
+  const rawIds = raw.map((f) => f.id);
   // Low-priority notes-to-self (deviations/assumptions) render LAST, capped hard, dropped first.
   const noteKeep = (cfg as { noteKeep?: number }).noteKeep ?? 8;
   const notes = durable.filter((f) => f.priority === "low").slice(-noteKeep);
@@ -690,13 +731,60 @@ export function renderPlatonic(facts: GoldenFact[], cfg: PlatonicConfig): string
   const memKeep = (cfg as { memoryKeep?: number }).memoryKeep ?? 20;
   const memoryLines = normal.filter((f) => f.source?.memory === true).slice(-memKeep);
   const ordered = [...normal.filter((f) => f.source?.memory !== true), ...memoryLines];
-  const lines = ordered.map((f) => `- ${f.id} [${factLabel(f)}] ${f.text.slice(0, cfg.maxFactLineChars)}${f.refs.length ? ` (refs: ${f.refs.slice(0, 6).join(", ")})` : ""}`);
+  const maxFactRefs = (cfg as { maxFactRefs?: number }).maxFactRefs ?? 6;
+  const maxDigestRefs = (cfg as { maxDigestRefs?: number }).maxDigestRefs ?? 6;
+  const refsSuffix = (f: GoldenFact, cap: number): string =>
+    f.refs.length ? ` (refs: ${f.refs.slice(0, cap).join(", ")})` : "";
+  const lines = ordered.map((f) => `- ${f.id} [${factLabel(f)}] ${f.text.slice(0, cfg.maxFactLineChars)}${refsSuffix(f, maxFactRefs)}`);
   if (raw.length) lines.push(`- [golden] ${raw.length} raw tool output(s) captured off-wire; use golden_recall('<id>') for the exact body`);
   const noteBlock = notes.length ? `\n- [golden] low-priority notes (deviations/assumptions):\n` + notes.map((f) => `  - ${f.text.slice(0, cfg.maxFactLineChars)}`).join("\n") : "";
-  if (lines.length <= cfg.maxFactLines) return `${STATIC}${lines.join("\n")}${noteBlock}`;
-  const drop = lines.length - cfg.maxFactLines + 1;
-  const folded = digestFacts(facts.slice(0, drop), facts[drop - 1]?.ts ?? Date.now());
-  return `${STATIC}${lines.slice(drop).join("\n")}\n- ${folded.id} [${factLabel(folded)}] ${folded.text} (refs: ${folded.refs.slice(0, 6).join(", ")})${noteBlock}`;
+  const noteIds = notes.map((f) => f.id);
+  let text: string;
+  let renderedIds: string[];
+  let digestIds: string[] = [];
+  let visibleRefs: string[];
+  if (lines.length <= cfg.maxFactLines) {
+    text = `${STATIC}${lines.join("\n")}${noteBlock}`;
+    renderedIds = ordered.map((f) => f.id);
+    visibleRefs = ordered.flatMap((f) => f.refs.slice(0, maxFactRefs));
+  } else {
+    const drop = lines.length - cfg.maxFactLines + 1;
+    // Digest EXACTLY the normal fact lines this render drops. The old code indexed
+    // `facts.slice(0, drop)`, which can include notes/raw/memory-reordered facts and
+    // omit dropped normal lines — certification then covered a different set than the
+    // wire. Keep the digest input and the dropped-line set identical.
+    const digestSource = ordered.slice(0, Math.min(drop, ordered.length));
+    const folded = digestFacts(digestSource, digestSource[digestSource.length - 1]?.ts ?? Date.now());
+    text = `${STATIC}${lines.slice(drop).join("\n")}\n- ${folded.id} [${factLabel(folded)}] ${folded.text}${refsSuffix(folded, maxDigestRefs)}${noteBlock}`;
+    renderedIds = ordered.slice(Math.min(drop, ordered.length)).map((f) => f.id);
+    digestIds = digestSource.map((f) => f.id);
+    visibleRefs = [
+      ...ordered.slice(Math.min(drop, ordered.length)).flatMap((f) => f.refs.slice(0, maxFactRefs)),
+      ...folded.refs.slice(0, maxDigestRefs),
+    ];
+  }
+  const covered = new Set([...renderedIds, ...digestIds, ...noteIds, ...rawIds]);
+  const droppedIds = facts.map((f) => f.id).filter((id) => !covered.has(id));
+  return {
+    text,
+    bytes: Buffer.byteLength(text, "utf8"),
+    renderedIds,
+    digestIds,
+    noteIds,
+    rawIds,
+    droppedIds,
+    visibleRefs: [...new Set(visibleRefs)],
+    renderHash: renderHash(text),
+  };
+}
+
+/**
+ * Render the facts as an append-only system section. Stable prefix: committed fact lines
+ * never change. Overflow folds the OLDEST lines into a digest appended at the END, so the
+ * prefix survives and coverage never oscillates between "folded" and "verbatim".
+ */
+export function renderPlatonic(facts: GoldenFact[], cfg: PlatonicConfig): string {
+  return renderPlatonicView(facts, cfg).text;
 }
 
 /** All facts in store order, oldest first. */
@@ -783,11 +871,14 @@ export function applyPlatonicEjection(
   messages: AnyMessage[],
   cfg: { tailKeepToolResults?: number },
   spentIds: Set<string>,
-  coverage: { bands: PCoverageBand[]; payloads: Record<string, string> },
+  coverage: { bands: PCoverageBand[]; payloads: Record<string, string>; visibleRefs?: string[] },
   facts: GoldenFact[],
   opts?: { only?: Set<string>; maxEvict?: number },
 ): PEjectionResult {
   const tailKeep = (cfg as { tailKeepToolResults?: number }).tailKeepToolResults ?? 4;
+  // WP1: certification is render-derived when the caller supplies the render's visible
+  // refs. A fact may hold refs that are trimmed off the line; those cannot purge.
+  const visible = coverage.visibleRefs ? new Set(coverage.visibleRefs) : undefined;
   // stage-1 output retention: `recentOutputKeep` (e.g. O=1) overrides; falls back to tailKeep.
   const recentOutputKeep = (cfg as { recentOutputKeep?: number }).recentOutputKeep ?? tailKeep;
   const recentThinkingKeep = (cfg as { recentThinkingKeep?: number }).recentThinkingKeep ?? 2;   // stage-1 (T=2)
@@ -821,8 +912,8 @@ export function applyPlatonicEjection(
       // v0.4 FR-3: no eviction without a valid certificate. Covered bands were gated on
       // summary validity + payload; per-tenant we still require a rendered card referencing
       // this id and an off-wire verbatim payload, with no self-only certification.
-      const covered = band?.allow === true && isCertified(id, facts, coverage.payloads);
-      const spentWithPayload = spentIds.has(id) && !!coverage.payloads[id] && isCertified(id, facts, coverage.payloads);
+      const covered = band?.allow === true && isCertified(id, facts, coverage.payloads, visible);
+      const spentWithPayload = spentIds.has(id) && !!coverage.payloads[id] && isCertified(id, facts, coverage.payloads, visible);
       if (!covered && !spentWithPayload) return m;
       if (!covered && protectedIds.has(id)) return m;
       // v0.4 pressure planner: restrict tool-result eviction to the planned ids / quota.
@@ -832,7 +923,7 @@ export function applyPlatonicEjection(
       bytesRemoved += verbatimBytes(m);
       changed = true;
       ejected += 1;
-      if (facts.some((f) => f.refs.includes(id) || f.source?.toolId === id)) factRefs += 1;
+      if (visible ? visible.has(id) : facts.some((f) => f.refs.includes(id) || f.source?.toolId === id)) factRefs += 1;
       const handle = formatRecallHandle(tr.toolName ?? "tool", id, facts, band?.seq ?? 0, verbatimBytes(m), covered ? "transported" : "consumed");
       return { ...m, content: [{ type: "text", text: handle }, ...imgs], deletionReason: covered ? "transported" : "consumed" } as AnyMessage;
     }
@@ -854,9 +945,6 @@ export function applyPlatonicEjection(
 }
 
 /** T(T(C)) = T(C): a second pass over an already-platonic store adds no facts. */
-export function factsFingerprint(facts: GoldenFact[]): string {
-  return [...new Set(facts.map((f) => f.id))].sort().join("|");
-}
 
 // ---------------------------------------------------------------------------
 // Subagent return gate (v4) — gate a coherent card before staging out

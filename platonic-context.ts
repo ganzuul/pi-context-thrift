@@ -1,9 +1,9 @@
 /**
  * platonic-context.ts — pi adapter for the platonic-representation compaction mode.
  *
- * A/B with the legacy adapter: PI_GOLDEN_MODE=legacy selects golden-context.ts; the
- * default selects this file. All wire-level machinery (KV anchoring, takeover, warm
- * prefill, scoping) is reused from golden-core.ts; only the SEMANTICS change:
+ * Single runtime path (the v0.2 transcript-replay adapter was removed in v0.4.1).
+ * All wire-level machinery (KV anchoring, takeover, warm prefill, scoping) is reused
+ * from golden-core.ts; the semantics are:
  *
  *   - the golden section is a dense, append-only TASK MODEL (facts), not transcript replay
  *   - tool outputs are stored verbatim off-wire and handles carry recall references
@@ -26,7 +26,6 @@ import {
   collectCheckpoint,
   collectSpentIds,
   contextPressureThreshold,
-  entryToJsonLine,
   estimateContextChars,
   estimateContextSize,
   findGitRoot,
@@ -74,9 +73,11 @@ import {
   parseSummaryFacts,
   recallPayload,
   renderPlatonic,
+  renderPlatonicView,
   type GateResult,
   type GoldenFact,
   type PlatonicConfig,
+  type RenderView,
 } from "./platonic-core.ts";
 
 function msgText(m: AnyMessage): string {
@@ -104,6 +105,7 @@ interface State {
   runGoldenRender?: string;
   wireSystem?: string;
   wireTools?: unknown[];
+  lastRender?: RenderView;
   ckptInFlight: boolean;
   ckptPromise?: Promise<void>;
   lastCkptStatus?: string;
@@ -155,7 +157,7 @@ function loadConfig(): { cfg: GoldenConfig; pcfg: PlatonicConfig } {
   };
 }
 
-/** Preserve the platonic extensions (facts/payloads/gate) that parseGoldenLine drops. */
+/** Preserve the platonic extensions (facts/payloads/gate) that pi's generic entry parser drops. */
 function parsePLine(line: string): PEntry | null {
   const t = line.trim();
   if (!t) return null;
@@ -270,7 +272,10 @@ export default function platonicContextExtension(pi: ExtensionAPI): void {
     recentOutputKeep: state.pcfg.recentOutputKeep,
     recentThinkingKeep: state.pcfg.recentThinkingKeep,
   });
-  const coverage = () => coverageFromPlatonic(state.entries);
+  const coverage = () => ({
+    ...coverageFromPlatonic(state.entries),
+    visibleRefs: renderPlatonicView(facts(), state.pcfg).visibleRefs,
+  });
   const spent = (): Set<string> => collectSpentIds(state.entries as GoldenEntry[]);
 
   function liveMessages(ctx: { sessionManager: { getBranch(): SessionEntry[] } }): AnyMessage[] {
@@ -278,6 +283,17 @@ export default function platonicContextExtension(pi: ExtensionAPI): void {
   }
 
   function currentStorePath(): string { return resolveStorePath(state.cfg, state.cwd, state.sessionId); }
+
+  /** WP0: render/cache attribution sidecar, next to the session store. */
+  function cacheLogPath(): string { return join(dirname(currentStorePath()), "golden.cache.jsonl"); }
+
+  function appendCacheRecord(record: Record<string, unknown>): void {
+    try {
+      const p = cacheLogPath();
+      ensureDir(p);
+      appendFileSync(p, `${JSON.stringify(record)}\n`, "utf8");
+    } catch { /* best effort: telemetry must never break a turn */ }
+  }
 
   function adoptScope(ctx: unknown): void {
     const { cwd, sessionId, persisted } = extractCtxScope(ctx);
@@ -415,6 +431,8 @@ export default function platonicContextExtension(pi: ExtensionAPI): void {
       const text = `${plan.userTexts.map((p) => `[user] ${p.text}`).join("\n")}\n` +
         `${plan.replyTexts.map((p) => `[reply] ${p.text}`).join("\n")}\n` +
         `${plan.callLines.join("\n")}\n[evidence] ${evidence}`.trim();
+      // Only refs visible in the post-commit render can certify later eviction.
+      const visibleAfter = new Set(renderPlatonicView([...facts(), ...summary.facts], state.pcfg).visibleRefs);
       const entry: PEntry = {
         seq: state.seq++, ts: Date.now(), kind: "checkpoint", text,
         spend: plan.toolCallIds,
@@ -425,7 +443,7 @@ export default function platonicContextExtension(pi: ExtensionAPI): void {
           allow: true, score: gate.alignment.score, k: state.pcfg.alignmentK, reasons: [],
           nullScore: gate.alignment.nullScore, margin: (gate.alignment.nullScore !== undefined) ? gate.alignment.score - gate.alignment.nullScore : undefined,
           citedToolIds: gate.citedToolIds, uncitedToolIds: gate.uncitedToolIds,
-          influenceFraction: gate.influenceFraction, certifiedToolIds: gate.certifiedToolIds,
+          influenceFraction: gate.influenceFraction, certifiedToolIds: gate.certifiedToolIds.filter((id) => visibleAfter.has(id)),
         },
       };
       const committed = await commitEntry(entry);
@@ -459,9 +477,10 @@ export default function platonicContextExtension(pi: ExtensionAPI): void {
   pi.on("before_agent_start", (event, ctx) => {
     adoptScope(ctx);
     state.runSystemPrompt = event.systemPrompt;
-    const section = renderPlatonic(facts(), state.pcfg);
-    state.runGoldenRender = section;
-    if (section) event.systemPromptOptions.sections[GOLDEN_SECTION_NAME] = section;
+    const view = renderPlatonicView(facts(), state.pcfg);
+    state.lastRender = view;
+    state.runGoldenRender = view.text;
+    if (view.text) event.systemPromptOptions.sections[GOLDEN_SECTION_NAME] = view.text;
   });
 
   pi.on("context", async (event, ctx) => {
@@ -471,7 +490,9 @@ export default function platonicContextExtension(pi: ExtensionAPI): void {
     const projected = toLlmMessages(messages);
     const tools = resolveToolLoadout(messages);
     const toolBytes = Buffer.byteLength(JSON.stringify(tools.length ? tools : (state.wireTools ?? [])), "utf8");
-    const render = renderPlatonic(facts(), state.pcfg);
+    const renderView = renderPlatonicView(facts(), state.pcfg);
+    state.lastRender = renderView;
+    const render = renderView.text;
     const system = state.wireSystem
       ? replaceGoldenSection(state.wireSystem, render) ?? state.wireSystem
       : spliceGoldenSection(state.runSystemPrompt ?? "", state.runGoldenRender ?? "", render) ?? state.runSystemPrompt ?? "";
@@ -524,9 +545,9 @@ export default function platonicContextExtension(pi: ExtensionAPI): void {
       // often ~3 chars/token here, not 4). Escalate levels until the whole request fits.
       // Include the NEW turn's facts so handles resolve instead of saying "unlinked".
       const allFacts = [...facts(), ...buildEmergencyFacts(messages, Date.now())];
-      let chosen = emergencyFold(messages, allFacts, 0, state.pcfg.emergencyTailResultChars, state.seq);
+      let chosen = emergencyFold(messages, allFacts, 0, state.pcfg.emergencyTailResultChars, state.seq, state.pcfg.emergencyOutputKeep);
       for (let level = 0; level < EMERGENCY_LEVELS.length; level++) {
-        const attempt = emergencyFold(messages, allFacts, level, state.pcfg.emergencyTailResultChars, state.seq);
+        const attempt = emergencyFold(messages, allFacts, level, state.pcfg.emergencyTailResultChars, state.seq, state.pcfg.emergencyOutputKeep);
         chosen = attempt;
         const wireTokens = ((estimateContextChars(system, toLlmMessages(attempt.messages)) + toolBytes) / 4) * safetyFactor;
         if (wireTokens < emergencyBudget) break;
@@ -685,6 +706,7 @@ export default function platonicContextExtension(pi: ExtensionAPI): void {
         EMERGENCY_LEVELS.length - 1,
         state.pcfg.emergencyTailResultChars,
         state.seq,
+        state.pcfg.emergencyOutputKeep,
       );
       entry = await commitCheckpoint(ctx as EvidenceContext, toLlmMessages(branchMessages), true, "emergency", ef.payloads);
       if (!entry) return { cancel: true };
@@ -763,6 +785,26 @@ export default function platonicContextExtension(pi: ExtensionAPI): void {
         systemChars: Buffer.byteLength(state.wireSystem ?? state.runSystemPrompt ?? "", "utf8"),
         toolSchemaBytes: Buffer.byteLength(JSON.stringify(state.wireTools ?? []), "utf8"),
       };
+      // WP0: tie this response's cache accounting to the exact render that was sent.
+      const view = state.lastRender ?? renderPlatonicView(facts(), state.pcfg);
+      const cacheRead = m.usage?.cacheRead ?? 0;
+      appendCacheRecord({
+        ts: m.timestamp ?? Date.now(),
+        session: state.sessionId || null,
+        model: key || null,
+        renderHash: view.renderHash,
+        renderBytes: view.bytes,
+        rendered: view.renderedIds.length,
+        digested: view.digestIds.length,
+        dropped: view.droppedIds.length,
+        raw: view.rawIds.length,
+        input: m.usage?.input ?? 0,
+        cacheRead,
+        cacheWrite: m.usage?.cacheWrite ?? 0,
+        output: m.usage?.output ?? 0,
+        prompt: promptTok,
+        cacheHitRate: promptTok > 0 ? +(cacheRead / promptTok).toFixed(4) : null,
+      });
     }
     if (state.lastCkptStatus && !state.lastCkptStatus.includes("measured") && promptTok > 0) {
       state.lastCkptStatus = `${state.lastCkptStatus} · measured ${formatTokens(promptTok)} tok`;
@@ -904,7 +946,7 @@ export default function platonicContextExtension(pi: ExtensionAPI): void {
       let note = "";
       if (mode === "emergency") {
         const allFacts = [...facts(), ...buildEmergencyFacts(messages, now)];
-        const ef = emergencyFold(messages, allFacts, EMERGENCY_LEVELS.length - 1, state.pcfg.emergencyTailResultChars, state.seq);
+        const ef = emergencyFold(messages, allFacts, EMERGENCY_LEVELS.length - 1, state.pcfg.emergencyTailResultChars, state.seq, state.pcfg.emergencyOutputKeep);
         entry = await commitCheckpoint(ctx as EvidenceContext, messages, true, "emergency", ef.payloads);
         note = `emergency fold: ${ef.ejected} result(s) collapsed, ${ef.trimmed} clipped, ${ef.reasoningStripped} reasoning block(s) stripped. HINDSIGHT: write a golden_remember(kind=open) note on what to do earlier next time to avoid this emergency.`;
       } else {
@@ -913,7 +955,7 @@ export default function platonicContextExtension(pi: ExtensionAPI): void {
         if (!entry) {
           // Knowledge can't commit (e.g. empty model summary on a small local model).
           // Don't make the model retry in a loop: fall through to the emergency operator.
-          const ef = emergencyFold(messages, [...facts(), ...buildEmergencyFacts(messages, now)], EMERGENCY_LEVELS.length - 1, state.pcfg.emergencyTailResultChars, state.seq);
+          const ef = emergencyFold(messages, [...facts(), ...buildEmergencyFacts(messages, now)], EMERGENCY_LEVELS.length - 1, state.pcfg.emergencyTailResultChars, state.seq, state.pcfg.emergencyOutputKeep);
           const known = payloadsFromEntries(state.entries);
           const fresh = Object.fromEntries(Object.entries(ef.payloads).filter(([k]) => !known[k]));
           entry = await commitCheckpoint(ctx as EvidenceContext, messages, true, "emergency", fresh);
@@ -1048,6 +1090,8 @@ export default function platonicContextExtension(pi: ExtensionAPI): void {
     { key: "minAlignmentMargin", label: "gate signal-above-null", kind: "int", step: 5, min: 0, max: 100 },
     { key: "alignmentK", label: "mutual-kNN k", kind: "int", step: 1, min: 1 },
     { key: "maxFactLines", label: "rendered fact lines", kind: "int", step: 10, min: 2 },
+    { key: "maxFactRefs", label: "refs per fact line", kind: "int", step: 1, min: 1 },
+    { key: "maxDigestRefs", label: "refs on digest line", kind: "int", step: 1, min: 1 },
     { key: "evictionMode", label: "eviction planner", kind: "enum", options: ["pressure", "off"] },
   ];
   // stored as fractions (0.5) but shown/edited as percent (50) for alignment keys
@@ -1149,13 +1193,41 @@ export default function platonicContextExtension(pi: ExtensionAPI): void {
     handler: async (_args, ctx) => {
       const g = state.lastGate;
       report(ctx, "golden-status", [
-        `mode: platonic (PI_GOLDEN_MODE=legacy for the old semantics)`,
+        `mode: platonic (single path)`,
         `store: ${currentStorePath()}`,
         `entries: ${state.entries.length}, seq: ${state.seq}, facts: ${facts().length}`,
         `payloads: ${Object.keys(coverage().payloads).length}`,
         `gate: ${g ? `${g.allow ? "allow" : "block"} · align ${g.alignment.score.toFixed(2)} (${g.alignment.paired}/${g.alignment.totalSource} paired)` : "none yet"}`,
         state.lastCkptStatus ?? "",
       ].filter(Boolean).join("\n"));
+    },
+  });
+
+  pi.registerCommand("golden-cache", {
+    description: "Show render/cache attribution from golden.cache.jsonl",
+    handler: async (args, ctx) => {
+      const p = cacheLogPath();
+      if (!existsSync(p)) { report(ctx, "golden-cache", `no attribution log yet: ${p}`); return; }
+      const n = Math.max(1, Math.min(50, Number.parseInt(args ?? "", 10) || 10));
+      const recs = readFileSync(p, "utf8").split("\n").filter(Boolean).map((line) => {
+        try { return JSON.parse(line) as Record<string, unknown>; } catch { return null; }
+      }).filter((r): r is Record<string, unknown> => r !== null);
+      const recent = recs.slice(-n);
+      const withPrompt = recent.filter((r) => Number(r.prompt ?? 0) > 0);
+      const avgHit = withPrompt.length
+        ? withPrompt.reduce((s, r) => s + Number(r.cacheHitRate ?? 0), 0) / withPrompt.length
+        : 0;
+      const lines = [
+        `log: ${p}`,
+        `records: ${recs.length} · showing ${recent.length} · avg cache hit: ${(avgHit * 100).toFixed(1)}%`,
+        ...recent.map((r) => {
+          const time = typeof r.ts === "number" ? new Date(r.ts).toISOString().slice(11, 19) : "?";
+          const hit = r.cacheHitRate === null || r.cacheHitRate === undefined ? "?" : `${(Number(r.cacheHitRate) * 100).toFixed(0)}%`;
+          return `${time} ${String(r.model ?? "?")} prompt=${Number(r.prompt ?? 0)} cache=${Number(r.cacheRead ?? 0)} hit=${hit} ` +
+            `render=${String(r.renderHash ?? "?")} (${Number(r.rendered ?? 0)}r/${Number(r.digested ?? 0)}d/${Number(r.dropped ?? 0)}x)`;
+        }),
+      ];
+      report(ctx, "golden-cache", lines.join("\n"));
     },
   });
 

@@ -23,10 +23,9 @@ const jiti = require(join(PI_DIR, "node_modules/jiti"))(join(__dirname, "run.mjs
   alias: { "@earendil-works/pi-coding-agent": join(__dirname, "_pi-stub.mjs"), typebox: join(PI_DIR, "node_modules/typebox/build/index.mjs") },
 });
 const P = jiti(join(__dirname, "..", "platonic-core.ts"));
-const G = jiti(join(__dirname, "..", "golden-core.ts"));
 
 const BUDGETS = [256, 512, 1024, 2048]; // rendered-section token caps (SwaT matched-U applied to text)
-const ARMS = ["no-compaction", "legacy", "platonic", "platonic+eviction"];
+const ARMS = ["no-compaction", "platonic", "platonic+eviction"];
 const cfg = P.parsePlatonicConfig({});
 
 // ---- fixture loading: pi base64-in-HTML exports AND raw JSONL session files ----
@@ -110,10 +109,6 @@ function measure(messages, arm, budgetTokens, neededToolIds) {
     rendered = renderCapped(facts, budgetTokens);
     // everything still verbatim in the raw tail
     for (const id of neededToolIds) tailVerbatim.add(id);
-  } else if (arm === "legacy") {
-    // legacy: no off-wire payload store; rendered text only; covered purge can't keep outputs recallable
-    const renderedFacts = facts.filter((f) => f.kind !== "evidence"); // legacy folds outputs
-    rendered = renderCapped(renderedFacts, budgetTokens);
   } else {
     // platonic: facts + off-wire payload index; recallable
     keptFacts = arm === "platonic+eviction"
@@ -181,8 +176,8 @@ function retentionOf(arm, budget) {
   return r.length ? r.reduce((s, x) => s + x.retention, 0) / r.length : 0;
 }
 for (const budget of BUDGETS) {
-  const ev = retentionOf("platonic+eviction", budget), pl = retentionOf("platonic", budget), lg = retentionOf("legacy", budget);
-  if (!(ev >= pl - 1e-9 && pl >= lg - 1e-9)) failures.push(`budget ${budget}: ${ev.toFixed(3)} !>= ${pl.toFixed(3)} !>= ${lg.toFixed(3)}`);
+  const ev = retentionOf("platonic+eviction", budget), pl = retentionOf("platonic", budget);
+  if (!(ev >= pl - 1e-9)) failures.push(`budget ${budget}: ${ev.toFixed(3)} !>= ${pl.toFixed(3)}`);
 }
 
 const result = { generatedAt: "1970-01-01T00:00:00Z", note: "Level A: transport invariant, not answer correctness.", fixtures: fixtures.length, budgets: BUDGETS, arms: ARMS, rows, acceptance: { pass: failures.length === 0, failures } };

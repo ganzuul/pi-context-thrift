@@ -1,13 +1,14 @@
 # SPEC v0.4 — Card-index compaction, pressure-driven eviction, and matched-budget retention
 
-**Status:** Accepted design, amended 2026-11-27 v2. **Steps 1–5 implemented (2026-11-27):**
-(1) schema split `kind`+`stamp`+`drawer`, `[fact]` preserved, `deriveDrawer`; (2) `nullScore`/
-`minAlignmentMargin`, `certified`/`isCertified`, `citedToolIds`/`influenceFraction`, no
-self-cert, `certified⇒payload`; (3) `planEviction` + `evictionMode`, `Q`/`θ(p)`/lease-value,
-referee, `off` reversible, `opts.only`; (4) `evictionMode:"pressure"` default, `legacy` arm
-kept; (5) `test/retention.mjs` + `bench/RESULTS-retention.md`, Level-A, `PI_REPLAY_FIXTURE`.
-**135 platonic + 191 legacy + retention harness green.** See `FINDINGS.md §27`. Target
-`v0.4.0-alpha.1`, behind the existing A/B switch.
+**Status:** Accepted design, amended 2026-11-27 v2; v0.4.1 cleanup 2026-11-30.
+**Steps 1–5 implemented (2026-11-27):** (1) schema split `kind`+`stamp`+`drawer`, `[fact]`
+preserved, `deriveDrawer`; (2) `nullScore`/`minAlignmentMargin`, `certified`/`isCertified`,
+`citedToolIds`/`influenceFraction`, no self-cert, `certified⇒payload`; (3) `planEviction` +
+`evictionMode`, `Q`/`θ(p)`/lease-value, referee, `off` reversible, `opts.only`; (4)
+`evictionMode:"pressure"` default (the v0.2 `legacy` arm was removed in v0.4.1); (5)
+`test/retention.mjs` + `bench/RESULTS-retention.md`, Level-A, `PI_REPLAY_FIXTURE`.
+**186 platonic + 56 shared-core + retention harness green.** See `FINDINGS.md §27`. Target
+`v0.4.1-alpha.1`, single runtime path.
 **Predecessor:** v0.3 platonic mode (`platonic-core.ts`, `platonic-context.ts`, `FINDINGS.md §19`–`§26`).
 **External grounding:** Huh et al. 2024 (Platonic Representation Hypothesis, arXiv:2405.07987v5);
 Alabdulkareem et al. 2026 (SwaT, arXiv:2610.15095v1) and Attention Matching (Zweiger et al. 2026,
@@ -388,16 +389,16 @@ still resolves after folding. No format change — guide cards are ordinary `Gol
   user question, the tool ids cited by the final answer ("needed evidence"), and existing checkpoint
   boundaries. **"Needed evidence" ground truth is itself fuzzy** (it's inferred from the final
   answer); state the heuristic and keep it deterministic.
-- **Arms:** `no-compaction`, `legacy` (`PI_GOLDEN_MODE=legacy`), `platonic` (`evictionMode: off`),
-  `platonic+eviction` (new defaults). Same fixture, same checkpoint positions.
+- **Arms:** `no-compaction`, `platonic` (`evictionMode: off`), `platonic+eviction` (new defaults).
+  (The `legacy` arm was removed with the v0.2 adapter in v0.4.1.) Same fixture, same checkpoint positions.
 - **Budgets:** cap the rendered `<golden>` section at 256 / 512 / 1024 / 2048 tokens via
-  `maxFactLines` / `maxGoldenSectionBytes` — SwaT's matched-`U` idea applied to text.
+  `maxFactLines` / `maxFactRefs` — SwaT's matched-`U` idea applied to text.
 - **Metric — evidence retention:** for each needed tool id, is it (a) in a rendered card, (b)
   recallable via `golden_recall`, or (c) still verbatim in the tail? Score = fraction recoverable.
   Also report: gate block rate, `influenceFraction`, pressure/quota, value density of evicted
   tenants, empty-evidence count, dangling out-guide count, rendered bytes, and `score − nullScore`.
 - **Output:** deterministic JSON + a short Markdown table in `bench/RESULTS-retention.md`.
-- **Acceptance:** `platonic+eviction` ≥ `platonic` ≥ `legacy` at every budget; zero empty-evidence
+- **Acceptance:** `platonic+eviction` ≥ `platonic` at every budget; zero empty-evidence
   checkpoints and zero dangling out-guides in both platonic arms.
 
 Level A needs no GPU/model and measures the *transport invariant*, not answer correctness — state
@@ -423,12 +424,12 @@ not wire live inference into CI.
 | Pressure | `θ(p)` rises with `p`; more tenants eligible at high pressure |
 | Calibration | null score undefined with one Y fact → absolute floor applies |
 | Guide cards | folded refs preserved; recall resolves after folding |
-| Backward compat | old 4-field `gate`, card without `drawer` parse; both suites green |
+| Backward compat | old 4-field `gate`, card without `drawer` parse; core suite green |
 | Harness | `test/retention.mjs` self-test on a synthetic fixture with a known uncertified tool id |
 
 ```sh
-node test/platonic.mjs      # new checks
-node test/run.mjs           # legacy regression
+node test/platonic.mjs      # live-path checks
+node test/run.mjs           # shared-core regression
 node test/retention.mjs     # Level A, requires PI_REPLAY_FIXTURE
 ```
 
@@ -438,7 +439,7 @@ node test/retention.mjs     # Level A, requires PI_REPLAY_FIXTURE
 
 1. Implement the model-facing contract and deterministic drawers first — verify no gate regressions.
 2. Implement the internal planner behind `evictionMode: "off"` (v0.3 behavior) — verify both suites.
-3. Flip the default to `"pressure"`; keep `PI_GOLDEN_MODE=legacy` as the other arm.
+3. Flip the default to `"pressure"` (the v0.2 A/B legacy mode was removed in v0.4.1).
 4. Run Level A on recorded sessions; publish `bench/RESULTS-retention.md`.
 5. Only then tune `minLeaseValue`, `valueGamma`, `minAlignment`, `minAlignmentMargin`.
 

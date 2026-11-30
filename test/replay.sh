@@ -8,10 +8,8 @@
 #
 # Arms:
 #   pi-only      no extension — baseline pi compaction on the old session
-#   plugin       golden-context loaded, default (conservative) config
-#   plugin-eject golden-context with autoEjectOldToolResults=true — "our compaction"
-#                actually rewriting spent results of the old session
-#   plugin-ckpt  golden-context idle checkpointing: a tool-using turn against the mock,
+#   plugin       pi-context-thrift loaded, default (platonic) config
+#   plugin-ckpt  pi-context-thrift idle checkpointing: a tool-using turn against the mock,
 #                then the background checkpoint (evidence summary + purge + prefill)
 #   plugin-hang  plugin + MOCK_HANG_SUMMARY=1: the compaction summary request never
 #                completes (engine stall) -> the wedge signature to recognize live
@@ -30,7 +28,7 @@ BASE_PORT="${BASE_PORT:-18201}"
   echo "       modifies the original." >&2
   exit 1; }
 
-ALL_ARMS=(pi-only plugin plugin-eject plugin-ckpt plugin-hang)
+ALL_ARMS=(pi-only plugin plugin-ckpt plugin-hang)
 ARMS=("$@")
 [ ${#ARMS[@]} -eq 0 ] && ARMS=("${ALL_ARMS[@]}")
 
@@ -44,15 +42,12 @@ run_arm() {
   # ---- assemble sandbox agent dir ----
   if [ "$arm" != "pi-only" ]; then
     mkdir -p "$sbx/extensions/golden-context"
-    cp "$SRC/golden-context.ts"          "$sbx/extensions/golden-context/index.ts"
+    cp "$SRC/index.ts"                   "$sbx/extensions/golden-context/index.ts"
+    cp "$SRC/platonic-context.ts"        "$sbx/extensions/golden-context/platonic-context.ts"
+    cp "$SRC/platonic-core.ts"           "$sbx/extensions/golden-context/platonic-core.ts"
     cp "$SRC/golden-core.ts"             "$sbx/extensions/golden-context/golden-core.ts"
   fi
   case "$arm" in
-    plugin-eject)
-      cat > "$sbx/golden-context/config.json" <<'JSON'
-{ "autoEjectOldToolResults": true, "tailKeepToolResults": 2, "minResultBytesToEject": 1024 }
-JSON
-      ;;
     plugin-hang)
       # The wedge repro must exercise PI's own summarizer (that's the untimeouted call
       # that hangs), so the golden takeover is switched off for this arm only.

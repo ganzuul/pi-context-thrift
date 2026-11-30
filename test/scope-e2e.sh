@@ -3,7 +3,7 @@
 #
 # Regression test for: "stores golden context per directory instead of per pi session."
 #
-#   run 1  projA (session 1) -> commit_decision fires; store lands under sessions/<id1>/
+#   run 1  projA (session 1) -> golden_remember fires; store lands under sessions/<id1>/
 #   run 2  projA (session 2, SAME dir) -> must NOT see session 1's golden (fresh session)
 #   run 3  projA (resume session 1) -> MUST see session 1's golden (persistence across resume)
 #
@@ -22,7 +22,9 @@ A_DIR="${A_DIR:-/tmp/pi-scope-e2e-projA}"
 CANARY="E2E-SCOPE-CANARY-8813"
 
 rm -rf "$SBX" "$A_DIR"; mkdir -p "$SBX/extensions/golden-context" "$A_DIR"
-cp "$SRC/golden-context.ts" "$SBX/extensions/golden-context/index.ts"
+cp "$SRC/index.ts"          "$SBX/extensions/golden-context/index.ts"
+cp "$SRC/platonic-context.ts" "$SBX/extensions/golden-context/platonic-context.ts"
+cp "$SRC/platonic-core.ts"  "$SBX/extensions/golden-context/platonic-core.ts"
 cp "$SRC/golden-core.ts"    "$SBX/extensions/golden-context/golden-core.ts"
 cat > "$SBX/models.json" <<JSON
 {"providers":{"mock":{"baseUrl":"http://127.0.0.1:$PORT/v1","api":"openai-completions","apiKey":"none",
@@ -42,7 +44,7 @@ if [ -n "${SCOPE_OVERRIDE:-}" ]; then
   echo "NOTE: scope override = $SCOPE_OVERRIDE (expect the isolation assertions to FAIL)"
 fi
 
-MOCK_LOG=/tmp/pi-scope-e2e-req.jsonl MOCK_FULL=1 MOCK_FULL_LOG="$FULL" MOCK_COMMIT_TEXT="$CANARY" \
+MOCK_LOG=/tmp/pi-scope-e2e-req.jsonl MOCK_FULL=1 MOCK_FULL_LOG="$FULL" MOCK_REMEMBER_TEXT="$CANARY" \
   node "$HERE/mock-backend.mjs" --port "$PORT" --toolcall 2 --loopcalls 1 --bigoutput 4000 \
   > /tmp/pi-scope-e2e-server.log 2>&1 &
 SRV=$!
@@ -65,7 +67,7 @@ want() { # $1 = file, $2 = 0|1 (must/must-not contain), $3 = needle, $4 = label
   if [ "$present" -eq "$2" ]; then echo "  ok  - $4"; else echo "  FAIL - $4 (found=$present want=$2)"; fails=$((fails+1)); fi
 }
 
-echo "=== run 1: project A, session 1 (commit_decision is forced) ==="
+echo "=== run 1: project A, session 1 (golden_remember is forced) ==="
 run_pi r1-A-s1 "$A_DIR" "Run bash once, then commit a decision."
 SESS1="$(ls -1t "$SBX"/sessions/*/*.jsonl 2>/dev/null | head -n1 || true)"
 echo "  session 1 file: ${SESS1:-none}"

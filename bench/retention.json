@@ -10,7 +10,6 @@
   ],
   "arms": [
     "no-compaction",
-    "legacy",
     "platonic",
     "platonic+eviction"
   ],
@@ -53,46 +52,6 @@
       "recovered": 2,
       "needed": 2,
       "renderedChars": 286,
-      "lastUser": "build and check types"
-    },
-    {
-      "fixture": "synthetic",
-      "arm": "legacy",
-      "budgetTokens": 256,
-      "retention": 0,
-      "recovered": 0,
-      "needed": 2,
-      "renderedChars": 189,
-      "lastUser": "build and check types"
-    },
-    {
-      "fixture": "synthetic",
-      "arm": "legacy",
-      "budgetTokens": 512,
-      "retention": 0,
-      "recovered": 0,
-      "needed": 2,
-      "renderedChars": 189,
-      "lastUser": "build and check types"
-    },
-    {
-      "fixture": "synthetic",
-      "arm": "legacy",
-      "budgetTokens": 1024,
-      "retention": 0,
-      "recovered": 0,
-      "needed": 2,
-      "renderedChars": 189,
-      "lastUser": "build and check types"
-    },
-    {
-      "fixture": "synthetic",
-      "arm": "legacy",
-      "budgetTokens": 2048,
-      "retention": 0,
-      "recovered": 0,
-      "needed": 2,
-      "renderedChars": 189,
       "lastUser": "build and check types"
     },
     {

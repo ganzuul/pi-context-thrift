@@ -1,5 +1,5 @@
 // Stub for "@earendil-works/pi-coding-agent" used ONLY by the isolated offline test.
-// It provides just the two runtime values golden-context.ts imports; type-only imports are
+// It provides just the two runtime values platonic-context.ts imports; type-only imports are
 // erased by jiti so they need no stub. getAgentDir is pointed at a temp dir by the runner
 // via PI_GOLDEN_TEST_AGENTDIR so tests never touch the user's real ~/.pi/agent.
 

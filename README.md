@@ -36,14 +36,13 @@ fidelity rather than assuming it:
   full monotone convergence.
 - **Per-session store**, append-only, no migration; undo archives, never deletes.
 
-> **Status:** `v0.4.0-alpha.2`, pi ≥ 0.86 (verified 0.86.1); live path reference, restart pi
-> after editing. **A/B:** `PI_GOLDEN_MODE=platonic` (default) / `legacy`. See `SPEC-v0.4.md`,
-> `FINDINGS.md`, `PATHS-NOT-TAKEN.md`.
+> **Status:** `v0.4.1-alpha.1`, pi ≥ 0.86 (verified 0.86.1); single runtime path, restart pi
+> after editing. See `SPEC-v0.4.md`, `FINDINGS.md`, `PATHS-NOT-TAKEN.md`.
 
 ## What it does
 
-Default **platonic mode**; legacy v0.2 (`PI_GOLDEN_MODE=legacy`) keeps transcript replay +
-`commit_decision`. Platonic mode (`platonic-core.ts` + `platonic-context.ts`):
+Single **platonic** runtime (`platonic-core.ts` + `platonic-context.ts`); the v0.2
+transcript-replay adapter was removed in v0.4.1.
 
 **Checkpoint, then purge.** After each turn (`agent_settled`), on a full window (`context`),
 or on `/compact` (`session_before_compact`, takeover), `commitCheckpoint`:
@@ -60,7 +59,7 @@ or on `/compact` (`session_before_compact`, takeover), `commitCheckpoint`:
    escalating levels; `emergencyOutputKeep` recall-clipped; conserved invariants.
 
 **Sizing** — KV-anchored, never raw history; `min(contextFullPct, window−reserve−margin)`;
-**emergency trigger uses real pressure**, not the 2.5× estimate. **Warm prefill** (legacy) —
+**emergency trigger uses real pressure**, not the 2.5× estimate. **Warm prefill** —
 `max_tokens:1` byte-exact next-request warming. **Counter** — `ckpt [N] · … · measured …`.
 
 **Self-regulation.** `<context-status>` **system-role** note via `context_with_system`:
@@ -84,18 +83,14 @@ own `compaction.enabled`.)
 preserved. Handle `[golden] bash #a1b2c3d4 removed · reason=transported; golden_recall('a1b2c3d4')`.
 `<golden>` = durable facts + out-guide + `<problem-solving>`; emergency raw collapsed.
 
-| env | effect |
-|---|---|
-| `PI_GOLDEN_MODE=platonic` (default) | gated task model + `golden_recall`/`golden_remember`/`golden_compact` |
-| `PI_GOLDEN_MODE=legacy` | v0.2 replay + `commit_decision` |
-
 **`platonic` config** (`config.json`): `alignmentK`3 `minAlignment`0.5 `minAlignmentMargin`0.15
-`summaryMinLines`1 `maxFactLines`60 `maxFactLineChars`300 `emergencyBudgetPct`50
-`emergencyTailResultChars`2000 `emergencyEstimateSafety`2.5 `compactCooldownMs`15000
-`evictionMode`"pressure" `minLeaseValue`0.35 `valueGamma`1.0 `idleOccupancyTarget`0.7
-`recentThinkingKeep`2 `recentOutputKeep`1 `emergencyOutputKeep`2 `memoryKeep`20.
+`maxFactLines`60 `maxFactLineChars`300 `maxFactRefs`6 `maxDigestRefs`6
+`emergencyTailResultChars`2000 `emergencyEstimateSafety`2.5 `compactCooldownMs`15000 `emergencyCooldownMs`60000
+`workingBufferTokens`16000 `emergencyFloorTokens`4000 `evictionMode`"pressure"
+`minLeaseValue`0.35 `valueGamma`1.0 `idleOccupancyTarget`0.7 `recentThinkingKeep`2
+`recentOutputKeep`1 `emergencyOutputKeep`2 `memoryKeep`20 `noteKeep`8.
 
-**Commands/tools**: `/golden-status`, `/golden-render`, `/golden-alignment`, `/golden-commit`,
+**Commands/tools**: `/golden-status`, `/golden-render`, `/golden-cache`, `/golden-alignment`, `/golden-commit`,
 `/golden-eject`, `/golden-undo`, `/golden-task-status`, `golden_recall`, `golden_remember`,
 `golden_compact`, `golden_subagent_return`, `golden_task_start`, `golden_task_end`, `golden_note`.
 
@@ -127,7 +122,7 @@ knowledge a small model won't produce.
 ## Install
 
 pi ≥ 0.86. `pi install git:github.com/ganzuul/pi-context-thrift`, or `pi install ./pi-context-thrift`, or manual copy
-(`index.ts`, `golden-core.ts`, `golden-context.ts`, `platonic-core.ts`, `platonic-context.ts`).
+(`index.ts`, `golden-core.ts`, `platonic-core.ts`, `platonic-context.ts`).
 Optional: `cp golden-context.config.json ~/.pi/agent/golden-context/config.json`. Live path
 reference — no reinstall; restart pi.
 
@@ -142,6 +137,7 @@ still intercepts; pi's `reserveTokens` would otherwise decide.)
 |---|---|
 | `/golden-status` | store, config, alignment, facts, payloads, context usage |
 | `/golden-render` | exact `<golden>` bytes |
+| `/golden-cache` | render/cache attribution from `golden.cache.jsonl` |
 | `/golden-alignment` | last gate score + paired facts |
 | `/golden-commit [kind] [spend:ids] <text>` | manual commit |
 | `/golden-eject` | dry-run what would change |
@@ -152,17 +148,15 @@ still intercepts; pi's `reserveTokens` would otherwise decide.)
 
 `PI_GOLDEN_CONFIG` → `<agentDir>/golden-context/config.json` → defaults.
 
-**Legacy keys**: `enabled`,`autoCheckpoint`,`contextFullPct`80,`contextOutputReserveTokens`8192,
+**Core keys**: `enabled`,`autoCheckpoint`,`contextFullPct`80,`contextOutputReserveTokens`8192,
 `contextSafetyMarginTokens`2048,`takeoverCompaction`,`checkpointPolicy`"with-tools",
-`summaryMaxTokens`512/`summaryTargetTokens`128,`callLineMaxChars`160,`hollowCoveredText`,
-`prefillAfterCheckpoint`,`autoEjectOldToolResults`false,`tailKeepToolResults`4,
-`minResultBytesToEject`2048,`stripThinkingOnSpend`,`maxGoldenSectionBytes`16000,
-`scope`"session",`goldenStoreRel`,`handleTemplate`.
+`summaryMaxTokens`512/`summaryTargetTokens`128,`callLineMaxChars`160,`tailKeepToolResults`4,
+`scope`"session",`goldenStoreRel`.
 
 **Retention**: purge only inside a rendered checkpoint's band; byte cap never hides unrendered;
 never mutates session storage; `<golden>` append-only; memory rotation never deletes.
 
-**Env**: `PI_GOLDEN_DUMP`, `PI_GOLDEN_DEBUG`, `PI_GOLDEN_CONFIG`, `PI_GOLDEN_MODE`,
+**Env**: `PI_GOLDEN_DUMP`, `PI_GOLDEN_DEBUG`, `PI_GOLDEN_CONFIG`,
 `PI_DIR`, `PI_CODING_AGENT_DIR`. Store `<agentDir>/golden-context/<scope>/golden.jsonl`
 (`session`→`sessions/<id>/`, `cwd`/`git`/`global`). `--no-session` in-memory. Append-only
 JSONL; no session data ships; no migration.
@@ -179,8 +173,8 @@ rescue; no unbounded render. See `FINDINGS.md`, `PATHS-NOT-TAKEN.md`.
 ## Tests
 
 ```sh
-node test/platonic.mjs    # 157
-node test/run.mjs         # 191 legacy
+node test/platonic.mjs    # 186 live-path
+node test/run.mjs         # 56 shared core
 node test/retention.mjs   # Level-A retention
 ./test/scope-e2e.sh  ./test/replay.sh  node test/loader-probe.mjs <dir>  ./run-golden-context.sh
 ```

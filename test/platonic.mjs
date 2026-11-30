@@ -140,6 +140,34 @@ const cfg = P.parsePlatonicConfig({ alignmentK: 2, minAlignment: 0.3 });
   const rendered = P.renderPlatonic(many, tight);
   check("render folds oldest into a digest at the tail (no oscillation)",
     rendered.includes("Settled earlier work") && !rendered.split("\n").some((l) => l.startsWith("- F1 [decision] fact number 1")));
+
+  // WP0: render attribution metadata must not change the wire bytes.
+  const v1 = P.renderPlatonicView(few, cfg);
+  const v2 = P.renderPlatonicView(grown, cfg);
+  check("render view text is byte-identical to renderPlatonic", v1.text === P.renderPlatonic(few, cfg) && v2.text === r2);
+  check("render view hashes the exact render bytes", v1.renderHash !== v2.renderHash && v1.bytes === Buffer.byteLength(v1.text, "utf8"));
+  check("render view reports rendered fact ids", v1.renderedIds.join(",") === "F1,F2" && v1.digestIds.length === 0);
+  const vt = P.renderPlatonicView(many, tight);
+  check("render view reports the digest input set", vt.digestIds.length > 0 && vt.text.includes("Settled earlier work"));
+  // WP1: digest exactly the dropped normal lines, not facts.slice(0, drop) (which can
+  // include notes/raw facts and omit dropped normal lines).
+  const noteMix = { id: "Fnote", kind: "decision", text: "assumption", refs: [], priority: "low", ts: 1 };
+  const rawMix = { id: "FrawMix", kind: "evidence", text: "raw", refs: ["traw"], source: { emergency: true }, ts: 1 };
+  const mixed = P.renderPlatonicView([mk(1), noteMix, mk(2), mk(3), rawMix], P.parsePlatonicConfig({ maxFactLines: 2 }));
+  check("digest input = exactly the dropped normal lines (no notes/raw leakage)",
+    mixed.digestIds.join(",") === "F1,F2,F3" && !mixed.digestIds.includes("Fnote") && !mixed.digestIds.includes("FrawMix"));
+  // WP1: only refs visible on the rendered line certify. Hidden refs cannot purge.
+  const refFact = { id: "Frefs", kind: "decision", text: "many refs", refs: ["a", "b", "c", "d"], ts: 1 };
+  const capped = P.renderPlatonicView([refFact], P.parsePlatonicConfig({ maxFactRefs: 2 }));
+  const visible = new Set(capped.visibleRefs);
+  check("visible refs are capped to what the line actually renders",
+    capped.visibleRefs.join(",") === "a,b" && capped.text.includes("refs: a, b") && !capped.text.includes("refs: a, b, c"));
+  check("isCertified rejects a hidden ref but accepts a visible one",
+    !P.isCertified("c", [refFact], { c: "payload" }, visible) &&
+    P.isCertified("a", [refFact], { a: "payload" }, visible) &&
+    P.isCertified("c", [refFact], { c: "payload" }));
+  const vraw = P.renderPlatonicView([...few, rawFact], cfg);
+  check("render view separates raw-pointer facts from durable renders", vraw.rawIds.join(",") === "Fraw" && vraw.renderedIds.join(",") === "F1,F2");
 }
 
 // ---- coverage + ejection: handles carry resolvable refs ----
@@ -162,23 +190,16 @@ const cfg = P.parsePlatonicConfig({ alignmentK: 2, minAlignment: 0.3 });
   ]);
   const rAllow = P.applyPlatonicEjection(mkMsg(1), { tailKeepToolResults: 0, recentThinkingKeep: 0 }, new Set(), allowed, facts);
   const rBlock = P.applyPlatonicEjection(mkMsg(1), { tailKeepToolResults: 0 }, new Set(), blocked, facts);
+  const rHidden = P.applyPlatonicEjection(mkMsg(1), { tailKeepToolResults: 0, recentThinkingKeep: 0 }, new Set(), { ...allowed, visibleRefs: [] }, facts);
+  const rVisible = P.applyPlatonicEjection(mkMsg(1), { tailKeepToolResults: 0, recentThinkingKeep: 0 }, new Set(), { ...allowed, visibleRefs: ["t1"] }, facts);
+  check("ejection: hidden refs cannot purge the tool result (render-derived certification)", rHidden.ejected === 0);
+  check("ejection: a visible ref certifies the same output", rVisible.ejected === 1 && rVisible.reasoningStripped === 1);
   check("ejection: allowed band collapses output", rAllow.ejected === 1 && rAllow.messages[0].content[0].text.startsWith("[golden]"));
   check("ejection: out-guide handle with deletion reason + recall key", /\[golden\] bash #t1 removed · reason=transported/.test(rAllow.messages[0].content[0].text) && /golden_recall\('t1'\)/.test(rAllow.messages[0].content[0].text));
   check("ejection: handle ref is resolvable via payload index", P.recallPayload([{ seq: 0, ts: 0, kind: "checkpoint", text: "", spend: [], payloads }], "t1") === "BUILD OK");
   check("ejection: allowed band strips reasoning", rAllow.reasoningStripped === 1);
   check("ejection: BLOCKED band leaves everything verbatim (no discontinuity)", rBlock.ejected === 0 && rBlock.reasoningStripped === 0 && rBlock.messages[0].content[0].text === "BUILD OK");
   check("ejection keeps tool-call pairing (message count stable)", rAllow.messages.length === 2 && rBlock.messages.length === 2);
-}
-
-// ---- convergence: idempotence of the fact set ----
-{
-  const facts = [
-    { id: "F1", kind: "decision", text: "a", refs: [], ts: 1 },
-    { id: "F2", kind: "evidence", text: "b", refs: [], ts: 2 },
-  ];
-  check("factsFingerprint is order-independent and idempotent",
-    P.factsFingerprint(facts) === P.factsFingerprint([...facts].reverse()) &&
-    P.factsFingerprint(facts) === P.factsFingerprint([...facts, ...facts]));
 }
 
 // ---- context telemetry (so the model can trigger compaction itself) ----
@@ -428,11 +449,13 @@ const cfg = P.parsePlatonicConfig({ alignmentK: 2, minAlignment: 0.3 });
   check("emergency clips an oversized protected tail result", hf.trimmed === 1 && hf.messages[1].content[0].text.length < 2200);
   check("emergency clip keeps a recall pointer", /golden_recall\('huge1'\)|recall\('huge1'\)/.test(hf.messages[1].content[0].text));
   check("emergency clip still stores the FULL output off-wire", hf.payloads.huge1.length === 51000);
-  check("emergency config defaults cap the window at 50% and tails at 2000 chars",
-    P.parsePlatonicConfig({}).emergencyBudgetPct === 50 && P.parsePlatonicConfig({}).emergencyTailResultChars === 2000);
+  check("emergency config defaults reserve 16k working + 4k floor and tail 2000 chars",
+    P.parsePlatonicConfig({}).workingBufferTokens === 16000
+    && P.parsePlatonicConfig({}).emergencyFloorTokens === 4000
+    && P.parsePlatonicConfig({}).emergencyTailResultChars === 2000);
 }
 
-// ---- dispatcher smoke (A/B mode, stubbed pi) ----
+// ---- dispatcher smoke (stubbed pi) ----
 {
   const index = jiti(join(__dirname, "..", "index.ts"));
   function harness() {
@@ -445,17 +468,14 @@ const cfg = P.parsePlatonicConfig({ alignmentK: 2, minAlignment: 0.3 });
     index.default(pi);
     return { handlers, tools, commands };
   }
-  process.env.PI_GOLDEN_MODE = "platonic";
   const platonic = harness();
-  check("index.ts default mode registers golden_recall", !!platonic.tools.golden_recall);
-  check("platonic mode registers golden_note", !!platonic.tools.golden_note);
-  check("platonic mode registers /golden-config dialog", !!platonic.commands["golden-config"]);
-  check("index.ts platonic mode registers golden-alignment", !!platonic.commands["golden-alignment"]);
+  check("index.ts registers golden_recall", !!platonic.tools.golden_recall);
+  check("index.ts registers golden_note", !!platonic.tools.golden_note);
+  check("index.ts registers /golden-config dialog", !!platonic.commands["golden-config"]);
+  check("index.ts registers /golden-cache", !!platonic.commands["golden-cache"]);
+  check("index.ts registers golden-alignment", !!platonic.commands["golden-alignment"]);
   check("index.ts wires the shared hooks", ["session_start", "before_agent_start", "context", "agent_settled", "session_before_compact"].every((h) => !!platonic.handlers[h]));
-  process.env.PI_GOLDEN_MODE = "legacy";
-  const legacy = harness();
-  check("index.ts legacy mode keeps commit_decision", !!legacy.tools.commit_decision && !legacy.tools.golden_recall);
-  delete process.env.PI_GOLDEN_MODE;
+  check("index.ts has one runtime path (no commit_decision)", !platonic.tools.commit_decision);
 }
 
 // ---- adapter end-to-end: the gate blocks the exact failure seen in the 7/7 store ----
@@ -568,6 +588,20 @@ const cfg = P.parsePlatonicConfig({ alignmentK: 2, minAlignment: 0.3 });
     check("telemetry note only names registered tools",
       /golden_remember/.test(String(lastCws?.content ?? "")) &&
       (!/golden_compact/.test(String(lastCws?.content ?? "")) || !!tools.golden_compact));
+
+    // WP0: message_end writes render/cache attribution next to the session store.
+    const cacheLogs = [];
+    (function walk(d) {
+      if (!fs.existsSync(d)) return;
+      for (const e of fs.readdirSync(d, { withFileTypes: true })) {
+        const p = path.join(d, e.name);
+        if (e.isDirectory()) walk(p);
+        else if (e.name === "golden.cache.jsonl") cacheLogs.push(p);
+      }
+    })(AGENT);
+    const cacheRecs = cacheLogs.flatMap((p) => fs.readFileSync(p, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)));
+    check("message_end writes a render/cache attribution record",
+      cacheRecs.length > 0 && typeof cacheRecs.at(-1).renderHash === "string" && cacheRecs.at(-1).prompt === 1);
 
     // quality filter: reject process-state + over-long dumps
     const proc = await tools.golden_remember.execute("x", { text: "Task in progress: (1) quick wins DONE; next, build status-manager" }, undefined, undefined, ctx);

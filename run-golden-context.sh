@@ -8,8 +8,8 @@
 # survived". Use --fresh for the old wipe-everything behavior.)
 #
 # Layout: pi auto-loads every top-level `extensions/*.ts`, so the multi-file extension lives in a
-# SUBDIR as `index.ts` (which imports the sibling `golden-core.ts`); golden-core.ts is NOT at the
-# top level, or pi tries to run it as a second extension and fails "does not export a factory".
+# SUBDIR as `index.ts` (which imports the sibling adapter/core files); the core files are NOT at the
+# top level, or pi tries to run them as separate extensions and fails "does not export a factory".
 #
 #   ./run-golden-context.sh              # interactive pi with the extension loaded
 #   ./run-golden-context.sh --fresh      # ...after wiping the sandbox (old behavior)
@@ -22,17 +22,19 @@ set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"     # repo root
 SRC="$HERE/golden-context"
-[ -f "$SRC/golden-context.ts" ] || SRC="$HERE"          # flattened checkout (pi-context-thrift)
+[ -f "$SRC/index.ts" ] || SRC="$HERE"                    # flattened checkout (pi-context-thrift)
 SBX="${SBX:-$HOME/.local/state/pi-golden-sandbox}"
 
-[ -f "$SRC/golden-context.ts" ] && [ -f "$SRC/golden-core.ts" ] || {
-  echo "error: missing $SRC/golden-context.ts or golden-core.ts" >&2; exit 1; }
+[ -f "$SRC/index.ts" ] && [ -f "$SRC/platonic-context.ts" ] && [ -f "$SRC/platonic-core.ts" ] && [ -f "$SRC/golden-core.ts" ] || {
+  echo "error: missing extension sources under $SRC" >&2; exit 1; }
 
 FRESH=0
 for a in "$@"; do [ "$a" = "--fresh" ] && FRESH=1; done
 [ "$FRESH" = "1" ] && rm -rf "$SBX"
 mkdir -p "$SBX/extensions/golden-context" "$SBX/golden-context"
-cp "$SRC/golden-context.ts"          "$SBX/extensions/golden-context/index.ts"
+cp "$SRC/index.ts"                   "$SBX/extensions/golden-context/index.ts"
+cp "$SRC/platonic-context.ts"        "$SBX/extensions/golden-context/platonic-context.ts"
+cp "$SRC/platonic-core.ts"           "$SBX/extensions/golden-context/platonic-core.ts"
 cp "$SRC/golden-core.ts"             "$SBX/extensions/golden-context/golden-core.ts"
 cp "$SRC/golden-context.config.json" "$SBX/golden-context/config.json"
 
@@ -72,7 +74,7 @@ if [ "$SELF" -eq 1 ]; then
 fi
 
 # --mock: run REAL pi against a dependency-free local backend. No GPU, no llama-swap, no model
-# load — and it is the only way to see the whole loop (loader -> commit_decision -> golden.jsonl
+# load — and it is the only way to see the whole loop (loader -> golden_remember -> golden.jsonl
 # -> <golden> section -> on-the-wire ejection) without waking the shared stack.
 if [ "$MOCK" -eq 1 ]; then
   MOCK_PORT="${MOCK_PORT:-18123}"
@@ -107,7 +109,7 @@ JSON
   echo "sandbox  : $PI_CODING_AGENT_DIR"
   echo "backend  : http://127.0.0.1:$MOCK_PORT/v1  (mock, NO GPU)"
   echo "requests : $MOCK_LOG  (one JSON line per LLM call)"
-  echo "golden   : $SBX/golden-context/golden.jsonl (appears after first commit_decision)"
+  echo "golden   : $SBX/golden-context/golden.jsonl (appears after the first checkpoint)"
   case " $* " in *" --model "*) ;; *) set -- "$@" --model mock/tinyclip ;; esac
   pi "$@"; rc=$?
   echo "── recorded requests ──"
@@ -118,7 +120,7 @@ except OSError: print('  (none)'); sys.exit()
 for l in lines:
     r=json.loads(l)
     print(f\"  turn={r['turn']} est={r['prompt_tokens']:6d} max_tokens={str(r['max_tokens']):5s} \"
-          f\"handles={r.get('handles')} commit={'Y' if 'commit_decision' in r['tools'] else 'n'} prefix={r['prefixHash'][:10]}\")
+          f\"handles={r.get('handles')} compact={'Y' if 'golden_compact' in r['tools'] else 'n'} prefix={r['prefixHash'][:10]}\")
 " 2>/dev/null || cat "${MOCK_LOG:-/tmp/pi-golden-mock-requests.jsonl}"
   exit $rc
 fi
