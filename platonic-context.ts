@@ -51,6 +51,9 @@ import {
   fixedBands,
   planEviction,
   noOutputStreak,
+  outputTruncSignals,
+  isOutputTruncError,
+  CHUNKING_ADVICE,
   coverageFromPlatonic,
   subagentReturnGate,
   isDeadEnd,
@@ -105,6 +108,7 @@ interface State {
   lastGate?: GateResult;
   lastCompactAt?: number;
   lastEmergencyAt?: number;
+  outputTruncStreak: number;
   lastStatus?: string;
   task?: TaskRecord;
   deadEnds: Set<string>;
@@ -247,6 +251,7 @@ export default function platonicContextExtension(pi: ExtensionAPI): void {
     cfg: loaded.cfg, pcfg: loaded.pcfg, entries: [], seq: 0,
     cwd: process.cwd(), sessionId: "", persisted: true, ckptInFlight: false, contextEstimateFactor: 1,
     deadEnds: new Set<string>(),
+    outputTruncStreak: 0,
   };
 
   // pi freezes the tool list at session start. A long-running session can predate a
@@ -648,6 +653,10 @@ export default function platonicContextExtension(pi: ExtensionAPI): void {
     if (repeats.length) {
       out.push({ role: "system", content: `<loop-catch>re-entering a recorded dead-end (${repeats.slice(0, 3).join("; ")}); it is marked [conflict]/[superseded]/[open]/failed with a reason — recall it, don't retry.</loop-catch>`, timestamp: Date.now() });
     }
+    // output-budget chunking: the model's own thinking already states the fix — mirror it back
+    if (state.outputTruncStreak >= 2) {
+      out.push({ role: "system", content: CHUNKING_ADVICE, timestamp: Date.now() });
+    }
     if (state.lastStatus) out.push({ role: "system", content: state.lastStatus, timestamp: Date.now() });
     return { messages: out as never };
   });
@@ -721,12 +730,22 @@ export default function platonicContextExtension(pi: ExtensionAPI): void {
     // dead-end tracking on failed tool results; recall accounting
     const tr = m as unknown as { role?: string; isError?: boolean; toolName?: string; toolCallId?: string; content?: unknown };
     if (m.role === "toolResult") {
+      const txt = (Array.isArray(tr.content) ? tr.content : []).map((c) => (c as { text?: string })?.text ?? "").join(" ");
       if (tr.isError) {
         const sig = deadEndSig(tr.toolName ?? "tool", tr.toolCallId ?? "");
         state.deadEnds.add(sig);
         if (state.task) state.task.deadEnds += 1;
       }
+      // output-budget truncation: a write that hit the output token limit
+      if (isOutputTruncError(txt)) state.outputTruncStreak += 1;
       if (tr.toolName === "golden_recall" && state.task) state.task.recalled += 1;
+    }
+    // output-budget: stop=length turn, or thinking that already states the chunking fix
+    if (m.role === "assistant") {
+      const think = (Array.isArray(m.content) ? m.content : []).map((b) => (b as { thinking?: string })?.thinking ?? "").join(" ");
+      const stop = (m as { stopReason?: string }).stopReason;
+      if (stop === "length" || outputTruncSignals(think)) state.outputTruncStreak += 1;
+      else if (stop === "stop") state.outputTruncStreak = 0;
     }
     const promptTok = m.role === "assistant" && m.usage
       ? (m.usage.input ?? 0) + (m.usage.cacheRead ?? 0) + (m.usage.cacheWrite ?? 0) : 0;

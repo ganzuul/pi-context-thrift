@@ -331,6 +331,17 @@ const cfg = P.parsePlatonicConfig({ alignmentK: 2, minAlignment: 0.3 });
   check("endTask finalizes + summarizes accounting", /task task-1 done/.test(ended.summary) && /tokens in=1000/.test(ended.summary) && ended.task.status === "done" && ended.task.endedTs === 200);
 }
 
+// ---- output-budget chunking trigger (thinking-trace self-correction) ----
+{
+  check("outputTruncSignals catches the model's own stated fix",
+    P.outputTruncSignals("I should write files one at a time, keeping each response compact."));
+  check("outputTruncSignals ignores unrelated thinking", !P.outputTruncSignals("the build passed with 20 warnings"));
+  check("isOutputTruncError catches the not-executed write error",
+    P.isOutputTruncError("Tool call \"write\" was not executed: the response hit the output token limit"));
+  check("CHUNKING_ADVICE mirrors one-file-per-call + re-issue",
+    /ONE file per tool call/.test(P.CHUNKING_ADVICE) && /re-issue any truncated write/.test(P.CHUNKING_ADVICE));
+}
+
 // ---- emergency one-shot + off-ramp checklist (v4) ----
 {
   check("emergencyCooldownMs default 60000", P.parsePlatonicConfig({}).emergencyCooldownMs === 60000);

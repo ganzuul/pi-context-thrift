@@ -1008,6 +1008,25 @@ export function contextStatusText(s: ContextStatusInput): string {
   ].join("\n");
 }
 
+/** Thinking-trace self-correction phrases: the model already knows the fix but drifts. */
+const OUTPUT_TRUNC_RE = /\b(one at a time|one file per|smaller increment|smaller (?:writes?|chunks?|files?)|keep (?:each|the) (?:response|write|file) (?:small|compact|short)|be more careful|re-?issue[^.]*complet|fewer files per|compact(?:er)? response|write[^.]*one[^.]*per)\b/i;
+
+/** Did this thinking trace contain output-budget self-correction? */
+export function outputTruncSignals(text: string): boolean {
+  return OUTPUT_TRUNC_RE.test(String(text ?? ""));
+}
+
+/** A tool result that reports an output-token-limit / not-executed truncation. */
+export function isOutputTruncError(text: string): boolean {
+  return /output token limit|not executed|may be truncated|hit the output|response hit the output/i.test(String(text ?? ""));
+}
+
+/** Harness instruction mirroring the model's own stated fix, for the chunking trigger. */
+export const CHUNKING_ADVICE =
+  "<output-budget hook> You hit the output-token limit (stop=length / a write was not executed). " +
+  "You already noted the fix: write ONE file per tool call, keep each response compact, and re-issue any truncated write with complete arguments. " +
+  "Do exactly that now; do not batch many files into one response.</output-budget>";
+
 /**
  * Trailing no-output streak (v4 hook): consecutive trailing assistant turns with no
  * write/edit and no plain-text answer. NOT counting a turn that itself emitted
