@@ -129,6 +129,10 @@ const cfg = P.parsePlatonicConfig({ alignmentK: 2, minAlignment: 0.3 });
   check("render preamble explains recall handles", r1.includes("golden_recall"));
   const rawFact = { id: "Fraw", kind: "evidence", text: "bash #abc12345 returned: a raw 280-char output excerpt", refs: ["abc12345"], source: { toolId: "abc12345", emergency: true }, ts: 1 };
   const renderedRaw = P.renderPlatonic([...few, rawFact], cfg);
+  // low-priority notes render separately, dropped first
+  const noteFact = { id: "Fn", kind: "decision", text: "col validated as integer >=0, not positive", refs: [], priority: "low", ts: 1 };
+  const rn = P.renderPlatonic([{ id: "F1", kind: "decision", text: "real fact", refs: [], ts: 1 }, noteFact], P.parsePlatonicConfig({}));
+  check("low-priority notes render in a separate block", rn.includes("low-priority notes") && rn.includes("col validated"));
   check("render collapses emergency raw facts into one pointer, not fake decisions",
     renderedRaw.includes("raw tool output(s) captured off-wire") && !renderedRaw.includes("a raw 280-char output excerpt"));
   const tight = P.parsePlatonicConfig({ maxFactLines: 4 });
@@ -444,6 +448,7 @@ const cfg = P.parsePlatonicConfig({ alignmentK: 2, minAlignment: 0.3 });
   process.env.PI_GOLDEN_MODE = "platonic";
   const platonic = harness();
   check("index.ts default mode registers golden_recall", !!platonic.tools.golden_recall);
+  check("platonic mode registers golden_note", !!platonic.tools.golden_note);
   check("platonic mode registers /golden-config dialog", !!platonic.commands["golden-config"]);
   check("index.ts platonic mode registers golden-alignment", !!platonic.commands["golden-alignment"]);
   check("index.ts wires the shared hooks", ["session_start", "before_agent_start", "context", "agent_settled", "session_before_compact"].every((h) => !!platonic.handlers[h]));

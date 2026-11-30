@@ -97,7 +97,7 @@ preserved. Handle `[golden] bash #a1b2c3d4 removed · reason=transported; golden
 
 **Commands/tools**: `/golden-status`, `/golden-render`, `/golden-alignment`, `/golden-commit`,
 `/golden-eject`, `/golden-undo`, `/golden-task-status`, `golden_recall`, `golden_remember`,
-`golden_compact`, `golden_subagent_return`, `golden_task_start`, `golden_task_end`.
+`golden_compact`, `golden_subagent_return`, `golden_task_start`, `golden_task_end`, `golden_note`.
 
 ## Subagents, dead-ends, per-task
 

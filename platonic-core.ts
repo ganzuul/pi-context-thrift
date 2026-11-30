@@ -62,6 +62,8 @@ export interface GoldenFact {
   deletionReason?: DeletionReason;
   /** v0.4+ id of the replacement fact when superseded. */
   supersededBy?: string;
+  /** v4 low-priority note-to-self (deviations/assumptions); rendered separately, dropped first. */
+  priority?: "low";
   ts: number;
 }
 
@@ -148,6 +150,7 @@ export function parsePlatonicConfig(raw: unknown): PlatonicConfig {
     recentOutputKeep: Math.max(0, Math.floor(num(o.recentOutputKeep, DEFAULT_PLATONIC_CONFIG.recentOutputKeep))),
     emergencyOutputKeep: Math.max(1, Math.floor(num(o.emergencyOutputKeep, DEFAULT_PLATONIC_CONFIG.emergencyOutputKeep))),
     memoryKeep: Math.max(1, Math.floor(num(o.memoryKeep, DEFAULT_PLATONIC_CONFIG.memoryKeep))),
+    noteKeep: Math.max(0, Math.floor(num(o.noteKeep, DEFAULT_PLATONIC_CONFIG.noteKeep))),
     evictionMode: o.evictionMode === "off" ? "off" : "pressure",
     minLeaseValue: num(o.minLeaseValue, DEFAULT_PLATONIC_CONFIG.minLeaseValue),
     valueGamma: num(o.valueGamma, DEFAULT_PLATONIC_CONFIG.valueGamma),
@@ -634,6 +637,7 @@ const PROBLEM_SOLVING =
   "Name the deliverable and definition of done. Producing output beats another re-verification. " +
   "<context-status>, <golden>, <problem-solving>, <loop_break/> and the loop-catch hook are NOT outputs and never finish a turn. " +
   "If you are repeating without progress, produce output or emit `<loop_break/>` once; the hook reinforces it. " +
+  "LOW-PRIORITY NOTES: record deviations, assumptions, and caveats (e.g. \"col validated as integer ≥0, not positive\") with golden_note — they carry forward at low priority, never as durable facts. " +
   "If the task is not done, consolidate pinned memories: merge duplicates, drop stale/process-state, keep only durable facts. " +
 "OFF-RAMP (finish a phase / the operation): when a phase is complete, call golden_task_end(status=done, text=<one gated card>) — do not keep re-verifying. " +
 "When the whole operation is done, call golden_task_end(status=done) with a final card and stop; a phase is done when its deliverable exists and its checks pass.\n" +
@@ -677,17 +681,22 @@ export function renderPlatonic(facts: GoldenFact[], cfg: PlatonicConfig): string
   // into one pointer line instead; the full bodies stay in the off-wire payload index.
   const durable = facts.filter((f) => f.source?.emergency !== true);
   const raw = facts.filter((f) => f.source?.emergency === true);
+  // Low-priority notes-to-self (deviations/assumptions) render LAST, capped hard, dropped first.
+  const noteKeep = (cfg as { noteKeep?: number }).noteKeep ?? 8;
+  const notes = durable.filter((f) => f.priority === "low").slice(-noteKeep);
+  const normal = durable.filter((f) => f.priority !== "low");
   // Memory rotation: render at most `memoryKeep` explicitly-pinned memories (source.memory);
   // older ones rotate out of the render (archived, never deleted). Consolidate if not done.
   const memKeep = (cfg as { memoryKeep?: number }).memoryKeep ?? 20;
-  const memoryLines = durable.filter((f) => f.source?.memory === true).slice(-memKeep);
-  const ordered = [...durable.filter((f) => f.source?.memory !== true), ...memoryLines];
+  const memoryLines = normal.filter((f) => f.source?.memory === true).slice(-memKeep);
+  const ordered = [...normal.filter((f) => f.source?.memory !== true), ...memoryLines];
   const lines = ordered.map((f) => `- ${f.id} [${factLabel(f)}] ${f.text.slice(0, cfg.maxFactLineChars)}${f.refs.length ? ` (refs: ${f.refs.slice(0, 6).join(", ")})` : ""}`);
   if (raw.length) lines.push(`- [golden] ${raw.length} raw tool output(s) captured off-wire; use golden_recall('<id>') for the exact body`);
-  if (lines.length <= cfg.maxFactLines) return `${STATIC}${lines.join("\n")}`;
+  const noteBlock = notes.length ? `\n- [golden] low-priority notes (deviations/assumptions):\n` + notes.map((f) => `  - ${f.text.slice(0, cfg.maxFactLineChars)}`).join("\n") : "";
+  if (lines.length <= cfg.maxFactLines) return `${STATIC}${lines.join("\n")}${noteBlock}`;
   const drop = lines.length - cfg.maxFactLines + 1;
   const folded = digestFacts(facts.slice(0, drop), facts[drop - 1]?.ts ?? Date.now());
-  return `${STATIC}${lines.slice(drop).join("\n")}\n- ${folded.id} [${factLabel(folded)}] ${folded.text} (refs: ${folded.refs.slice(0, 6).join(", ")})`;
+  return `${STATIC}${lines.slice(drop).join("\n")}\n- ${folded.id} [${factLabel(folded)}] ${folded.text} (refs: ${folded.refs.slice(0, 6).join(", ")})${noteBlock}`;
 }
 
 /** All facts in store order, oldest first. */

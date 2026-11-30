@@ -932,6 +932,25 @@ export default function platonicContextExtension(pi: ExtensionAPI): void {
   });
 
   pi.registerTool({
+    name: "golden_note",
+    label: "Low-priority note to self",
+    description: "Record a deviation, assumption, or caveat (e.g. 'col validated as integer ≥0, not positive') at LOW priority. Notes carry forward in a compact low-priority block, never as durable facts, and are dropped first under render pressure.",
+    promptSnippet: "Record a low-priority deviation/assumption note.",
+    parameters: Type.Object({ text: Type.String({ description: "one short, self-contained caveat/deviation/assumption" }) }),
+    async execute(_id, params) {
+      const text = String(params.text ?? "").trim();
+      if (text.length < 8) return { content: [{ type: "text", text: "golden_note: too short" }], details: { ok: false } } as never;
+      const parsed = parseSummaryFacts(`[fact] ${text}`, Date.now());
+      const fact = { ...parsed.facts[0], priority: "low" as const };
+      await commitEntry({
+        seq: state.seq++, ts: Date.now(), kind: "record", text, spend: [],
+        facts: [fact], gate: { allow: true, score: 1, k: state.pcfg.alignmentK, reasons: ["note"] } as never,
+      });
+      return { content: [{ type: "text", text: `golden_note: low-priority note [${fact.id}] recorded` }], details: { ok: true, id: fact.id } } as never;
+    },
+  });
+
+  pi.registerTool({
     name: "golden_task_start",
     label: "Start a per-task accounting span",
     description: "Begin a task; per-task context accounting starts. Returns taskId.",
