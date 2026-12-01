@@ -29,7 +29,8 @@ fidelity rather than assuming it:
 - **Lossless.** Verbatim tool outputs are stored off-wire once; handles are resolvable
   (`golden_recall('id')`). Messages are never deleted; tool-call↔result pairing holds.
 - **Wire-only.** pi session storage is never mutated; `/export` stays vanilla; the `<golden>`
-  + `<problem-solving>` prefix is byte-stable for KV cache.
+  + `<problem-solving>` prefix is byte-stable **until the fact cap** — overflow folds the
+  oldest lines into a digest, which is a deliberate re-prefill cliff (measured, not hidden).
 - **Contract, don't create.** Compaction reduces noise/entropy without reducing information;
   it can't make a model trust already-settled facts. It converges toward a fixed point only
   when no remaining tenant is eligible; we measure retention, not just size. No promise of
@@ -76,6 +77,17 @@ own `compaction.enabled`.)
 **Eviction planner** (`planEviction`, internal): `B=W−R−M`, `U`, `p`, `Q`; lease value `v_i`;
 `θ(p)`; knapsack `v_i/s_i`; certified-only; `protected`; referee; fallback; `needsGuideCard`;
 `evictionMode=pressure|off`.
+
+**Render attribution (WP0).** `renderPlatonicView()` is the single render pass: it returns the
+exact wire bytes plus `renderHash`, rendered/digested/dropped fact ids, and the refs actually
+visible on the wire. Every assistant response appends one JSON line to
+`golden.cache.jsonl` next to the session store (model, prompt/cache tokens, hit rate, render
+hash and fact counts). `/golden-cache` shows a compact tail; the full path is printed.
+
+**Render-derived certification (WP1).** Only refs visible in the rendered fact/digest lines can
+certify eviction — a fact that holds a ref trimmed off the line cannot purge. The digest folds
+exactly the normal fact lines the render drops (no notes/raw/memory-reordered leakage), so the
+certified set and the visible set are the same set.
 
 ## Platonic mode
 
@@ -153,8 +165,9 @@ still intercepts; pi's `reserveTokens` would otherwise decide.)
 `summaryMaxTokens`512/`summaryTargetTokens`128,`callLineMaxChars`160,`tailKeepToolResults`4,
 `scope`"session",`goldenStoreRel`.
 
-**Retention**: purge only inside a rendered checkpoint's band; byte cap never hides unrendered;
-never mutates session storage; `<golden>` append-only; memory rotation never deletes.
+**Retention**: purge only inside a rendered checkpoint's band; certification is render-derived
+(hidden refs never purge); never mutates session storage; `<golden>` append-only; memory
+rotation never deletes.
 
 **Env**: `PI_GOLDEN_DUMP`, `PI_GOLDEN_DEBUG`, `PI_GOLDEN_CONFIG`,
 `PI_DIR`, `PI_CODING_AGENT_DIR`. Store `<agentDir>/golden-context/<scope>/golden.jsonl`
