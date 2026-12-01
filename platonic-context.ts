@@ -1204,11 +1204,12 @@ export default function platonicContextExtension(pi: ExtensionAPI): void {
   });
 
   pi.registerCommand("golden-cache", {
-    description: "Show render/cache attribution from golden.cache.jsonl",
+    description: "Show render/cache attribution from golden.cache.jsonl (compact; full log path printed)",
     handler: async (args, ctx) => {
       const p = cacheLogPath();
       if (!existsSync(p)) { report(ctx, "golden-cache", `no attribution log yet: ${p}`); return; }
-      const n = Math.max(1, Math.min(50, Number.parseInt(args ?? "", 10) || 10));
+      // Widget height is limited: default to a short tail and keep each line narrow.
+      const n = Math.max(1, Math.min(20, Number.parseInt(args ?? "", 10) || 5));
       const recs = readFileSync(p, "utf8").split("\n").filter(Boolean).map((line) => {
         try { return JSON.parse(line) as Record<string, unknown>; } catch { return null; }
       }).filter((r): r is Record<string, unknown> => r !== null);
@@ -1218,14 +1219,15 @@ export default function platonicContextExtension(pi: ExtensionAPI): void {
         ? withPrompt.reduce((s, r) => s + Number(r.cacheHitRate ?? 0), 0) / withPrompt.length
         : 0;
       const lines = [
-        `log: ${p}`,
-        `records: ${recs.length} · showing ${recent.length} · avg cache hit: ${(avgHit * 100).toFixed(1)}%`,
+        `${recs.length} records · showing ${recent.length} · avg hit ${(avgHit * 100).toFixed(0)}%`,
         ...recent.map((r) => {
           const time = typeof r.ts === "number" ? new Date(r.ts).toISOString().slice(11, 19) : "?";
           const hit = r.cacheHitRate === null || r.cacheHitRate === undefined ? "?" : `${(Number(r.cacheHitRate) * 100).toFixed(0)}%`;
-          return `${time} ${String(r.model ?? "?")} prompt=${Number(r.prompt ?? 0)} cache=${Number(r.cacheRead ?? 0)} hit=${hit} ` +
-            `render=${String(r.renderHash ?? "?")} (${Number(r.rendered ?? 0)}r/${Number(r.digested ?? 0)}d/${Number(r.dropped ?? 0)}x)`;
+          const model = String(r.model ?? "?").replace(/^.*\//, "");
+          return `${time} ${model} p=${Number(r.prompt ?? 0)} c=${Number(r.cacheRead ?? 0)} h=${hit} ` +
+            `r=${String(r.renderHash ?? "?").slice(0, 8)} ${Number(r.rendered ?? 0)}r/${Number(r.digested ?? 0)}d/${Number(r.dropped ?? 0)}x`;
         }),
+        `full: ${p}`,
       ];
       report(ctx, "golden-cache", lines.join("\n"));
     },
