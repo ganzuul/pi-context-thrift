@@ -1,7 +1,7 @@
 {
   "name": "pi-context-thrift",
-  "version": "0.4.1-alpha.1",
-  "description": "In-flight compaction for pi: evicts thinking and tool output while waiting for the user, replaced by short inferred evidence. Idle + context-full checkpoints, warm prefill, live context counter.",
+  "version": "0.4.1-beta.1",
+  "description": "Gated, lossless context compaction for the pi harness: contracts the window only after durable facts are carried into a conserved task model and verbatim tool outputs are recoverable off-wire (golden_recall). Idle + context-full checkpoints, emergency fold, live status line.",
   "license": "Apache-2.0",
   "type": "module",
   "pi": {
@@ -11,12 +11,49 @@
   },
   "info": {
     "install": "pi install git:github.com/ganzuul/pi-context-thrift",
-    "requires": "pi >= 0.86 (verified against 0.86.1)",
+    "requires": "pi >= 0.87 (context_with_system hook; API surface checked against 1.8.0)",
     "store": "<agentDir>/golden-context/golden.jsonl (append-only; honors PI_CODING_AGENT_DIR)",
     "env": {
       "PI_GOLDEN_DUMP": "1 | <path> — record every provider request body (what the LLM actually sees)",
       "PI_GOLDEN_DEBUG": "1 — trace prefill/skip decisions",
       "PI_GOLDEN_CONFIG": "<path> — alternate config file"
     }
-  }
+  },
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "scripts": {
+    "test": "node test/run.mjs && node test/platonic.mjs && node test/retention.mjs"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-tui": "*",
+    "typebox": "*"
+  },
+  "peerDependenciesMeta": {
+    "@earendil-works/pi-coding-agent": {
+      "optional": true
+    },
+    "@earendil-works/pi-tui": {
+      "optional": true
+    },
+    "typebox": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "jiti": "^2.7.0",
+    "typebox": "^1.3.27"
+  },
+  "files": [
+    "index.ts",
+    "golden-core.ts",
+    "platonic-core.ts",
+    "platonic-context.ts",
+    "status-board.ts",
+    "lib",
+    "golden-context.config.json",
+    "README.md",
+    "LICENSE"
+  ]
 }

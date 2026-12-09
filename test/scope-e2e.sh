@@ -26,6 +26,8 @@ cp "$SRC/index.ts"          "$SBX/extensions/golden-context/index.ts"
 cp "$SRC/platonic-context.ts" "$SBX/extensions/golden-context/platonic-context.ts"
 cp "$SRC/platonic-core.ts"  "$SBX/extensions/golden-context/platonic-core.ts"
 cp "$SRC/golden-core.ts"    "$SBX/extensions/golden-context/golden-core.ts"
+cp "$SRC/status-board.ts"   "$SBX/extensions/golden-context/status-board.ts"
+rm -rf "$SBX/extensions/golden-context/lib" && cp -r "$SRC/lib" "$SBX/extensions/golden-context/lib"
 cat > "$SBX/models.json" <<JSON
 {"providers":{"mock":{"baseUrl":"http://127.0.0.1:$PORT/v1","api":"openai-completions","apiKey":"none",
 "models":[{"id":"tinyclip","name":"Mock tinyclip","reasoning":true,

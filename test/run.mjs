@@ -22,6 +22,7 @@ const jiti = jitiRequire(join(__dirname, "run.mjs"), {
 });
 
 const core = jiti(join(__dirname, "..", "golden-core.ts"));
+const platonicCore = jiti(join(__dirname, "..", "platonic-core.ts"));
 
 let pass = 0, fail = 0;
 function check(name, cond) {
@@ -198,3 +199,18 @@ check("collectSpentIds gathers spend ids", spent.has("callA") && spent.has("call
 
 console.log(`\ncore: ${pass} passed, ${fail} failed`);
 if (fail) process.exit(1);
+
+// ---- safeUi: a stale ctx (getter throws) must not crash async checkpoint work ----
+{
+  const stale = {
+    get ui() {
+      throw new Error("This extension ctx is stale after session replacement or reload.");
+    },
+  };
+  check("safeUi returns undefined for a stale ctx instead of throwing",
+    platonicCore.safeUi(stale) === undefined);
+  check("safeUi passes through a live ui",
+    platonicCore.safeUi({ ui: { setStatus() {} } }) !== undefined);
+  check("safeUi tolerates a missing ctx",
+    platonicCore.safeUi(undefined) === undefined);
+}

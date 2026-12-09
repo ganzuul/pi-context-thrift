@@ -100,7 +100,7 @@ const server = createServer((req, res) => {
     // "compaction in flight forever" wedge without touching normal agent turns.
     const wire = JSON.stringify(messages);
     const isSummary = /context summarization assistant|<previous-summary>|<conversation>/.test(wire);
-    const isEvidence = /empirical evidence against the assistant's thinking trace/.test(wire);
+    const isEvidence = /filing index cards about completed work/.test(wire);
     // The "leading prefix" pi sends: system message + tool definitions, in wire order.
     const prefix = JSON.stringify(messages[0] ?? "") + JSON.stringify(j.tools ?? []);
     const promptTokens = estTokens(JSON.stringify(messages)) + estTokens(JSON.stringify(j.tools ?? []));

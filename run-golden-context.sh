@@ -25,7 +25,7 @@ SRC="$HERE/golden-context"
 [ -f "$SRC/index.ts" ] || SRC="$HERE"                    # flattened checkout (pi-context-thrift)
 SBX="${SBX:-$HOME/.local/state/pi-golden-sandbox}"
 
-[ -f "$SRC/index.ts" ] && [ -f "$SRC/platonic-context.ts" ] && [ -f "$SRC/platonic-core.ts" ] && [ -f "$SRC/golden-core.ts" ] || {
+[ -f "$SRC/index.ts" ] && [ -f "$SRC/platonic-context.ts" ] && [ -f "$SRC/platonic-core.ts" ] && [ -f "$SRC/golden-core.ts" ] && [ -f "$SRC/status-board.ts" ] && [ -d "$SRC/lib" ] || {
   echo "error: missing extension sources under $SRC" >&2; exit 1; }
 
 FRESH=0
@@ -36,6 +36,8 @@ cp "$SRC/index.ts"                   "$SBX/extensions/golden-context/index.ts"
 cp "$SRC/platonic-context.ts"        "$SBX/extensions/golden-context/platonic-context.ts"
 cp "$SRC/platonic-core.ts"           "$SBX/extensions/golden-context/platonic-core.ts"
 cp "$SRC/golden-core.ts"             "$SBX/extensions/golden-context/golden-core.ts"
+cp "$SRC/status-board.ts"            "$SBX/extensions/golden-context/status-board.ts"
+rm -rf "$SBX/extensions/golden-context/lib" && cp -r "$SRC/lib" "$SBX/extensions/golden-context/lib"
 cp "$SRC/golden-context.config.json" "$SBX/golden-context/config.json"
 
 # pi's built-in rewrite-compaction is DISABLED here: golden-context owns compaction

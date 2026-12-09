@@ -856,6 +856,330 @@ const cfg = P.parsePlatonicConfig({ alignmentK: 2, minAlignment: 0.3 });
       /golden_recall\('big1'\)/.test(recallText) && recallText.includes("51000 chars") && recallText.includes(big));
   }
 
+  // ---- session isolation + atomic undo ----
+  {
+    const handlers = {}, tools = {}, commands = {};
+    platonic.default({
+      on(n, h) { (handlers[n] ||= []).push(h); },
+      registerTool(t) { tools[t.name] = t; }, registerCommand(n, c) { commands[n] = c; },
+    });
+    const notes = [];
+    const mkCtx = (sid, tag) => ({
+      cwd: "/tmp/platonic-session-iso",
+      ui: { setStatus() {}, setWidget() {}, notify(m) { notes.push(String(m)); } },
+      model: { id: "tiny", provider: "mock" }, thinkingLevel: "off", isIdle: () => true,
+      modelRegistry: {
+        getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "k" }),
+        streamSimple: () => ({ result: async () => ({ content: [{ type: "text", text: `[fact] bash #${tag}1: make passed cleanly in ${tag}` }] }) }),
+      },
+      sessionManager: {
+        getSessionId: () => sid, getSessionFile: () => `/tmp/${sid}.jsonl`, getCwd: () => "/tmp/platonic-session-iso",
+        getBranch: () => [
+          { type: "message", message: { role: "user", content: [{ type: "text", text: `build ${tag}` }], timestamp: 100 } },
+          { type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: `${tag}1`, name: "bash", arguments: {} }], timestamp: 101 } },
+          { type: "message", message: { role: "toolResult", toolCallId: `${tag}1`, toolName: "bash", content: [{ type: "text", text: `BUILD OK ${tag}` }], timestamp: 102 } },
+          { type: "message", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Built." }], timestamp: 103 } },
+        ],
+      },
+    });
+    const sidA = `isoA-${Date.now()}`, sidB = `isoB-${Date.now()}`;
+    const ctxA = mkCtx(sidA, "alpha"), ctxB = mkCtx(sidB, "beta");
+    await handlers.session_start[0]({}, ctxA);
+    const a = await tools.golden_compact.execute("x", { mode: "knowledge" }, undefined, undefined, ctxA);
+    check("iso: session A commits a checkpoint", a.details?.ok === true);
+    const sysA = { systemPrompt: "base", systemPromptOptions: { sections: {} } };
+    handlers.before_agent_start[0](sysA, ctxA);
+    check("iso: session A renders its own facts", /alpha/.test(JSON.stringify(sysA.systemPromptOptions.sections)));
+    await handlers.session_start[0]({}, ctxB);
+    const sysB = { systemPrompt: "base", systemPromptOptions: { sections: {} } };
+    handlers.before_agent_start[0](sysB, ctxB);
+    check("iso: session B does not see session A's facts after session_start", !/alpha/.test(JSON.stringify(sysB.systemPromptOptions.sections)));
+    // switch without session_start: adoptScope must reset too
+    handlers.before_agent_start[0](sysA, ctxA);
+    check("iso: switching back via adoptScope restores A, not B", /alpha/.test(JSON.stringify(sysA.systemPromptOptions.sections)));
+
+    // atomic undo: store is replaced via rename; no temp files left; archive written
+    await commands["golden-undo"].handler("1", ctxA);
+    const storeDir = path.join(AGENT, "golden-context", "sessions");
+    const dirs = fs.existsSync(storeDir) ? fs.readdirSync(storeDir).filter((d) => d.includes(sidA)) : [];
+    const files = dirs.flatMap((d) => fs.readdirSync(path.join(storeDir, d)));
+    check("undo: no temp files left behind", files.length > 0 && !files.some((f) => f.endsWith(".tmp")));
+    check("undo: removed entry archived", files.includes("golden.undone.jsonl"));
+    check("undo: notifies removal", notes.some((n) => /golden-undo: removed 1 entry/.test(n)));
+  }
+
+  // ---- status board: severity, TTL, degraded-scope surfacing ----
+  {
+    const { StatusBoard } = jiti(join(__dirname, "..", "status-board.ts"));
+    let t = 1000;
+    const b = new StatusBoard({ now: () => t });
+    check("board: empty renders undefined", b.render() === undefined);
+    b.post("scope", { text: "sticky", severity: "warn" });
+    b.post("ev", { text: "event", ttlMs: 100 });
+    check("board: warn outranks info", b.render() === "⚠ sticky │ event");
+    check("board: next expiry reported", b.nextExpiryIn() === 100);
+    t += 101;
+    check("board: ephemeral expires, sticky stays", b.render() === "⚠ sticky" && b.nextExpiryIn() === undefined);
+    b.post("ck", { text: "ckpt 1", ttlMs: 50 });
+    check("board: amend keeps slot", b.amend("ck", " · m") && b.render().includes("ckpt 1 · m"));
+    t += 60;
+    check("board: amend refuses expired slot", b.amend("ck", "x") === false);
+    b.post("ev", { text: "again", ttlMs: 10 }); b.post("ev", { text: "replaced", ttlMs: 10 });
+    check("board: same slot replaces, never stacks", b.render().split("│").length === 2 && b.render().includes("replaced"));
+    for (let i = 0; i < 5; i++) b.post(`k${i}`, { text: `m${i}` });
+    check("board: caps segments with (+n)", /\(\+\d+\)$/.test(b.render()));
+
+    // degraded scope is surfaced to the user, then cleared when a real session id arrives
+    const handlers = {};
+    const statuses = [];
+    platonic.default({ on(n, h) { (handlers[n] ||= []).push(h); }, registerTool() {}, registerCommand() {} });
+    const mk = (sid) => ({
+      cwd: "/tmp/platonic-status-scope",
+      ui: { setStatus(k, v) { statuses.push(v); }, setWidget() {}, notify() {} },
+      sessionManager: { getSessionId: () => sid, getSessionFile: () => "/tmp/status-scope.jsonl", getBranch: () => [] },
+    });
+    await handlers.session_start[0]({}, mk(""));
+    check("status: no session id warns about cwd-shared store", statuses.some((x) => /shared by cwd/.test(x ?? "")));
+    statuses.length = 0;
+    await handlers.session_start[0]({}, mk("stat-ok-1"));
+    check("status: real session clears the degraded warning", !statuses.some((x) => /shared by cwd|memory-only/.test(x ?? "")));
+  }
+
+  // ---- non-blocking evidence: timeout, preemption, emergency supersede, cost records ----
+  {
+    fs.mkdirSync(path.join(AGENT, "golden-context"), { recursive: true });
+    const cfgPath = path.join(AGENT, "golden-context", "config.json");
+    fs.writeFileSync(cfgPath, JSON.stringify({ platonic: { evidenceTimeoutMs: 1000 } }));
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    function setup(tag, streamImpl) {
+      const handlers = {}, tools = {}, commands = {}, notes = [], statuses = [], reports = [];
+      platonic.default({ on(n, h) { (handlers[n] ||= []).push(h); }, registerTool(t) { tools[t.name] = t; }, registerCommand(n, c) { commands[n] = c; } });
+      const sid = `ev-${tag}-${Date.now()}`;
+      const ctx = {
+        cwd: `/tmp/platonic-ev-${tag}`,
+        ui: { setStatus(k, v) { statuses.push(v); }, setWidget(k, l) { reports.push(l.join("\n")); }, notify(m, k) { notes.push([String(m), k]); } },
+        model: { id: "tiny", provider: "mock" }, thinkingLevel: "off", isIdle: () => true,
+        modelRegistry: { getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "k" }), streamSimple: streamImpl },
+        sessionManager: {
+          getSessionId: () => sid, getSessionFile: () => `/tmp/${sid}.jsonl`, getCwd: () => `/tmp/platonic-ev-${tag}`,
+          getBranch: () => [
+            { type: "message", message: { role: "user", content: [{ type: "text", text: `build ${tag}` }], timestamp: 100 } },
+            { type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: `${tag}1`, name: "bash", arguments: {} }], timestamp: 101 } },
+            { type: "message", message: { role: "toolResult", toolCallId: `${tag}1`, toolName: "bash", content: [{ type: "text", text: `BUILD OK ${tag}` }], timestamp: 102 } },
+            { type: "message", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Built." }], timestamp: 103 } },
+          ],
+        },
+      };
+      const evRecs = () => {
+        const out = [];
+        (function walk(d) { for (const e of fs.readdirSync(d, { withFileTypes: true })) { const q = path.join(d, e.name); if (e.isDirectory()) walk(q); else if (e.name === "golden.cache.jsonl" && q.includes(sid)) for (const l of fs.readFileSync(q, "utf8").split("\n").filter(Boolean)) { const r = JSON.parse(l); if (r.kind === "evidence") out.push(r); } } })(AGENT);
+        return out;
+      };
+      return { handlers, tools, commands, notes, statuses, reports, ctx, sid, evRecs };
+    }
+    const goodText = (tag) => `[fact] bash #${tag}1: make passed cleanly in ${tag}`;
+
+    // 1) hung provider: bounded by evidenceTimeoutMs, recorded as timeout, nothing wedged
+    {
+      const t = setup("hang", () => ({ result: () => new Promise(() => {}) }));
+      await t.handlers.session_start[0]({}, t.ctx);
+      const t0 = Date.now();
+      t.handlers.agent_settled[0]({}, t.ctx);
+      await sleep(1500);
+      const r = t.evRecs();
+      check("evidence: hung call is bounded by evidenceTimeoutMs", r.length === 1 && r[0].outcome === "timeout" && r[0].wallMs >= 900 && r[0].wallMs < 1500);
+      check("evidence: timeout has unknown usage (never shown as 0 tok)", r[0]?.usageKnown === false && r[0]?.input === null);
+      check("evidence: timeout surfaces a warning", t.notes.some(([m, k]) => k === "warning" && /timed out/.test(m)));
+    }
+
+    // 2) user input preempts an idle call: silent, instant, recorded as aborted
+    {
+      let seenSignal;
+      const t = setup("pre", (_m, _c, o) => {
+        seenSignal = o.signal;
+        return { result: () => new Promise((res) => o.signal.addEventListener("abort", () => res({ stopReason: "aborted", content: [] }))) };
+      });
+      await t.handlers.session_start[0]({}, t.ctx);
+      t.notes.length = 0; // ignore startup warnings; we are testing preemption silence
+      t.handlers.agent_settled[0]({}, t.ctx);
+      await sleep(30);
+      const tIn = Date.now();
+      for (const h of t.handlers.input ?? []) h({ type: "input", text: "next" }, t.ctx);
+      const dt = Date.now() - tIn;
+      await sleep(50);
+      check("evidence: input hook does not wait (sync abort)", dt < 20 && seenSignal?.aborted === true);
+      check("evidence: preemption is silent (no warning toast)", !t.notes.some(([, k]) => k === "warning"));
+      const r = t.evRecs();
+      check("evidence: preempted call recorded as aborted", r.length === 1 && r[0].outcome === "aborted" && r[0].usageKnown === false);
+      check("evidence: preempted call commits nothing", !fs.existsSync(path.join(AGENT, "golden-context", "sessions")) ||
+        ![...fs.readdirSync(path.join(AGENT, "golden-context", "sessions"))].some((d) => d.includes(t.sid) && fs.existsSync(path.join(AGENT, "golden-context", "sessions", d, "golden.jsonl")) && fs.readFileSync(path.join(AGENT, "golden-context", "sessions", d, "golden.jsonl"), "utf8").includes("checkpoint")));
+    }
+
+    // 3) a provider that ignores the abort signal and answers late must still not commit mid-turn
+    {
+      let release;
+      const t = setup("late", () => ({ result: () => new Promise((res) => { release = () => res({ stopReason: "stop", content: [{ type: "text", text: goodText("late") }], usage: { input: 300, output: 40 } }); }) }));
+      await t.handlers.session_start[0]({}, t.ctx);
+      t.notes.length = 0; // ignore startup warnings; we are testing preemption silence
+      t.handlers.agent_settled[0]({}, t.ctx);
+      await sleep(30);
+      for (const h of t.handlers.before_agent_start) h({ systemPrompt: "x", systemPromptOptions: { sections: {} } }, t.ctx);
+      release();
+      await sleep(60);
+      const r = t.evRecs();
+      check("evidence: a provider that ignores abort cannot commit after preemption (aborted, usage unknown)", r.length === 1 && r[0].outcome === "aborted" && r[0].usageKnown === false);
+    }
+
+    // 3b) emergency fold supersedes an in-flight knowledge call instead of returning null
+    {
+      const t = setup("sup", (_m, _c, o) => ({ result: () => new Promise((res) => o.signal.addEventListener("abort", () => res({ stopReason: "aborted", content: [] }))) }));
+      await t.handlers.session_start[0]({}, t.ctx);
+      t.notes.length = 0; // ignore startup warnings; we are testing preemption silence
+      t.handlers.agent_settled[0]({}, t.ctx);
+      await sleep(30);
+      const res = await t.tools.golden_compact.execute("x", { mode: "emergency" }, undefined, undefined, t.ctx);
+      check("evidence: emergency supersedes an in-flight knowledge call", res.details?.ok === true && /emergency/.test(res.content[0].text) && res.details?.noop !== true);
+      await sleep(30);
+      check("evidence: superseded call recorded as aborted", t.evRecs().some((x) => x.outcome === "aborted"));
+    }
+
+    // 3c) session_before_compact: overflow skips the model call; manual does not wait on an idle call
+    {
+      let calls = 0;
+      const t = setup("cmp", () => { calls++; return { result: async () => ({ stopReason: "stop", content: [{ type: "text", text: goodText("cmp") }] }) }; });
+      await t.handlers.session_start[0]({}, t.ctx);
+      const out = await t.handlers.session_before_compact[0]({ reason: "overflow", branchEntries: [], preparation: { tokensBefore: 1 }, signal: new AbortController().signal }, t.ctx);
+      check("compact: overflow never calls the evidence model", calls === 0 && out !== undefined);
+      const ac = new AbortController(); ac.abort();
+      const out2 = await t.handlers.session_before_compact[0]({ reason: "manual", branchEntries: [], preparation: { tokensBefore: 1 }, signal: ac.signal }, t.ctx);
+      check("compact: aborted signal cancels compaction", out2?.cancel === true);
+    }
+
+    // 4) cost: usage is recorded, summarised in /golden-status and /golden-cache, restored on resume
+    {
+      const t = setup("cost", () => ({ result: async () => ({ stopReason: "stop", content: [{ type: "text", text: goodText("cost") }], usage: { input: 1000, output: 200, cost: { total: 0.0123 } } }) }));
+      await t.handlers.session_start[0]({}, t.ctx);
+      const r1 = await t.tools.golden_compact.execute("x", { mode: "knowledge" }, undefined, undefined, t.ctx);
+      check("cost: knowledge checkpoint commits", r1.details?.ok === true && r1.details?.seq !== undefined);
+      const rec = t.evRecs();
+      check("cost: record carries kind/trigger/outcome/usage", rec.length === 1 && rec[0].outcome === "committed" && rec[0].trigger === "tool" && rec[0].input === 1000 && rec[0].cost === 0.0123);
+      await t.commands["golden-status"].handler("", t.ctx);
+      check("cost: /golden-status shows evidence totals", /evidence calls: 1 call \(1 committed\).*1\.2k tok/.test(t.reports.at(-1) ?? ""));
+      await t.commands["golden-cache"].handler("", t.ctx);
+      check("cost: /golden-cache separates evidence from turn records", /evidence \(this session\): 1 call/.test(t.reports.at(-1) ?? "") && /ev tool committed/.test(t.reports.at(-1) ?? ""));
+      await t.handlers.session_start[0]({}, t.ctx);     // resume
+      await t.commands["golden-status"].handler("", t.ctx);
+      check("cost: totals restored from the sidecar on resume", /evidence calls: 1 call/.test(t.reports.at(-1) ?? ""));
+    }
+    fs.rmSync(cfgPath, { force: true });
+  }
+
+  // ---- config validation + pi compaction.enabled check ----
+  {
+    check("validateConfig: valid default-like object has no warnings",
+      P.validateConfig({ enabled: true, scope: "session", platonic: { evidenceTimeoutMs: 5000, evictionMode: "pressure" } }).length === 0);
+    check("validateConfig: rejects non-object root",
+      P.validateConfig([1, 2]).some((w) => /JSON object/.test(w)));
+    check("validateConfig: flags unknown keys and bad types/enums", (() => {
+      const w = P.validateConfig({ bogus: 1, enabled: "yes", scope: "planet", platonic: { nope: 2, evictionMode: "bad" } });
+      return w.some((x) => /bogus/.test(x))
+        && w.some((x) => /enabled/.test(x))
+        && w.some((x) => /scope/.test(x))
+        && w.some((x) => /nope/.test(x))
+        && w.some((x) => /evictionMode/.test(x));
+    })());
+
+    const cfgDir = path.join(AGENT, "golden-context");
+    const cfgPath = path.join(cfgDir, "config.json");
+    const settingsPath = path.join(AGENT, "settings.json");
+    fs.mkdirSync(cfgDir, { recursive: true });
+    const cwdDir = fs.mkdtempSync(path.join(tmpdir(), "pi-cfg-test-"));
+    const handlers = {}, notes = [], statuses = [];
+    platonic.default({ on(n, h) { (handlers[n] ||= []).push(h); }, registerTool() {}, registerCommand() {} });
+    const ctx = {
+      cwd: cwdDir,
+      ui: { setStatus(_k, v) { statuses.push(v); }, setWidget() {}, notify(m, k) { notes.push([String(m), k]); } },
+      sessionManager: { getSessionId: () => "cfg-1", getSessionFile: () => "/tmp/cfg-1.jsonl", getCwd: () => cwdDir, getBranch: () => [] },
+    };
+
+    // 1) invalid JSON in config.json + missing settings.json (compaction.enabled defaults true)
+    fs.writeFileSync(cfgPath, "{ not valid json");
+    await handlers.session_start[0]({}, ctx);
+    check("config: invalid JSON surfaces warning status and notify",
+      statuses.some((s) => /config: invalid JSON/.test(s ?? "")) && notes.some(([m, k]) => k === "warning" && /invalid JSON/.test(m)));
+    check("compaction: warns when pi settings.json is absent (defaults true)",
+      statuses.some((s) => /compaction\.enabled is on/.test(s ?? "")) && notes.some(([m, k]) => k === "warning" && /compaction\.enabled/.test(m)));
+
+    // 2) valid config.json + compaction.enabled=false clears both warnings
+    notes.length = 0; statuses.length = 0;
+    fs.writeFileSync(cfgPath, JSON.stringify({ enabled: true, scope: "session" }));
+    fs.writeFileSync(settingsPath, JSON.stringify({ compaction: { enabled: false } }));
+    await handlers.session_start[0]({}, ctx);
+    check("config+compaction: valid config and disabled compaction emit no warnings",
+      notes.length === 0 && !statuses.some((s) => /config:|compaction\.enabled/.test(s ?? "")));
+
+    // 3) project .pi/settings.json overriding global false -> true triggers warning again
+    notes.length = 0; statuses.length = 0;
+    fs.mkdirSync(path.join(cwdDir, ".pi"), { recursive: true });
+    fs.writeFileSync(path.join(cwdDir, ".pi", "settings.json"), JSON.stringify({ compaction: { enabled: true } }));
+    await handlers.session_start[0]({}, ctx);
+    check("compaction: project .pi/settings.json override to true triggers warning",
+      notes.some(([m, k]) => k === "warning" && /compaction\.enabled/.test(m)));
+
+    fs.rmSync(cfgPath, { force: true });
+    fs.rmSync(settingsPath, { force: true });
+    fs.rmSync(cwdDir, { recursive: true, force: true });
+  }
+
+  // ---- store safety: load errors (read-only), corrupt lines, 0600 permissions ----
+  {
+    const handlers = {}, tools = {}, notes = [], statuses = [];
+    platonic.default({ on(n, h) { (handlers[n] ||= []).push(h); }, registerTool(t) { tools[t.name] = t; }, registerCommand() {} });
+    const cwdDir = fs.mkdtempSync(path.join(tmpdir(), "pi-store-safe-"));
+    const sid = `safe-${Date.now()}`;
+    const mkCtx = () => ({
+      cwd: cwdDir,
+      ui: { setStatus(_k, v) { statuses.push(v); }, setWidget() {}, notify(m, k) { notes.push([String(m), k]); } },
+      sessionManager: { getSessionId: () => sid, getSessionFile: () => `/tmp/${sid}.jsonl`, getCwd: () => cwdDir, getBranch: () => [] },
+    });
+    const ctx = mkCtx();
+    await handlers.session_start[0]({}, ctx);
+    const pin = await tools.golden_remember.execute("r1", { text: "store perms check in /tmp/foo.ts:1" }, undefined, undefined, ctx);
+    check("store: golden_remember commits", pin.details?.ok === true);
+    const storeFile = path.join(AGENT, "golden-context", "sessions", sid, "golden.jsonl");
+    const mode = fs.statSync(storeFile).mode & 0o777;
+    check("store: golden.jsonl created with 0600 permissions", mode === 0o600);
+
+    // Corrupt line is skipped without crashing and surfaced on the status board
+    statuses.length = 0;
+    fs.appendFileSync(storeFile, "{corrupt json line\n");
+    await handlers.session_start[0]({}, ctx);
+    check("store: corrupt line warning surfaced on status board",
+      statuses.some((s) => /1 corrupt line\(s\) skipped/.test(s ?? "")));
+
+    // Unreadable store (directory in place of golden.jsonl) sets read-only and blocks writes
+    const badSid = `bad-${Date.now()}`;
+    const badDir = path.join(AGENT, "golden-context", "sessions", badSid, "golden.jsonl");
+    fs.mkdirSync(badDir, { recursive: true });
+    statuses.length = 0; notes.length = 0;
+    const badCtx = {
+      cwd: cwdDir,
+      ui: { setStatus(_k, v) { statuses.push(v); }, setWidget() {}, notify(m, k) { notes.push([String(m), k]); } },
+      sessionManager: { getSessionId: () => badSid, getSessionFile: () => `/tmp/${badSid}.jsonl`, getCwd: () => cwdDir, getBranch: () => [] },
+    };
+    await handlers.session_start[0]({}, badCtx);
+    check("store: unreadable store surfaces error status and notify",
+      statuses.some((s) => /store unreadable \(read-only\)/.test(s ?? "")) && notes.some(([, k]) => k === "error"));
+    let blocked = false;
+    try {
+      await tools.golden_remember.execute("r2", { text: "should refuse append in /tmp/bar.ts:2" }, undefined, undefined, badCtx);
+    } catch (err) {
+      blocked = /read-only/.test(String(err));
+    }
+    check("store: unreadable store refuses append", blocked);
+    fs.rmSync(cwdDir, { recursive: true, force: true });
+  }
+
   const goodRun = await runTurn("[fact] bash #tCK1: make -j8 passed with 20 warnings in /src", "/tmp/platonic-good-turn");
   const ck = goodRun.lines.find((l) => l.kind === "checkpoint");
   check("adapter: dense evidence commits a checkpoint", !!ck);

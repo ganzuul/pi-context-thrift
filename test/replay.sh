@@ -46,6 +46,8 @@ run_arm() {
     cp "$SRC/platonic-context.ts"        "$sbx/extensions/golden-context/platonic-context.ts"
     cp "$SRC/platonic-core.ts"           "$sbx/extensions/golden-context/platonic-core.ts"
     cp "$SRC/golden-core.ts"             "$sbx/extensions/golden-context/golden-core.ts"
+    cp "$SRC/status-board.ts"            "$sbx/extensions/golden-context/status-board.ts"
+    rm -rf "$sbx/extensions/golden-context/lib" && cp -r "$SRC/lib" "$sbx/extensions/golden-context/lib"
   fi
   case "$arm" in
     plugin-hang)

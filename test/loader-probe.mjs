@@ -11,7 +11,7 @@ import { pathToFileURL } from "node:url";
 
 // pi's install dir: PI_DIR env -> `pi` on PATH -> `npm root -g` (see _pi-dir.mjs)
 const { resolvePiDir } = await import("./_pi-dir.mjs");
-const PI = resolvePiDir();
+const PI = resolvePiDir({ requirePi: true });
 const agentDir = process.argv[2] || process.env.PI_CODING_AGENT_DIR || "/tmp/pi-golden-sandbox";
 
 const loader = await import(pathToFileURL(`${PI}/dist/core/extensions/loader.js`).href);
