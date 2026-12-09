@@ -1320,6 +1320,16 @@ const cfg = P.parsePlatonicConfig({ alignmentK: 2, minAlignment: 0.3 });
     check("parseSummaryFacts: accepts markdown bullets and ignores code fences",
       bulletSummary.ok === true && bulletSummary.facts.length === 2);
 
+    // Markdown headings and bold-wrapped tags/IDs (real Qwen4 output) are accepted and extract clean #ids
+    const mdSummary = P.parseSummaryFacts(
+      "## Index Cards\n---\n**[fact] #MGG2n8AeRaozhRNlLYwbK0E3lTCmUiVF:** llamaswap metrics endpoint confirmed\n- **[fact] #8txS9fWejbJPpycd3xAN2kbu9emm3lsi:** `llamaswap_gpu` parsed cleanly",
+      1,
+    );
+    check("parseSummaryFacts: accepts markdown headings + bold-wrapped [fact] #id:** with clean refs",
+      mdSummary.ok === true && mdSummary.facts.length === 2 &&
+      mdSummary.facts[0].refs.includes("MGG2n8AeRaozhRNlLYwbK0E3lTCmUiVF") &&
+      mdSummary.facts[1].refs.includes("8txS9fWejbJPpycd3xAN2kbu9emm3lsi"));
+
     // 8-char prefix certifies full toolCallId in citedToolIds and isCertified
     const prefTr = P.extractTranscriptFacts([
       { role: "toolResult", toolCallId: "a1b2c3d4e5f67890", toolName: "bash", content: [{ type: "text", text: "OK" }], timestamp: 1 },

@@ -36,7 +36,7 @@ export const PLATONIC_EVIDENCE_SYSTEM =
   "- open: unresolved or unverified\n" +
   "- conflict: two results disagree\n" +
   "- superseded: was true, now replaced — say by what\n\n" +
-  "Write one card per tool result, exactly:\n" +
+  "Write one card per tool result, plain text only (no Markdown headings, bold, or bullets), exactly:\n" +
   "  [stamp] tool #id: one short line\n\n" +
   "If you set a card aside, still name its #id so an out-guide can find it.";
 

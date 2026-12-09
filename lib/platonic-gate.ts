@@ -257,12 +257,14 @@ export function parseSummaryFacts(text: string, ts: number): ValidationResult {
   const problems: string[] = [];
   const lines = String(text ?? "").split("\n").map((l) => l.trim()).filter(Boolean);
   for (const rawLine of lines) {
-    if (/^```/.test(rawLine)) continue;
-    const line = rawLine.replace(/^(?:[-*•]\s+|\d+[.)]\s+)/, "");
-    const m = /^\[(fact|open|conflict|superseded|entity|evidence)\]\s*(.+)$/i.exec(line);
+    if (/^```/.test(rawLine) || /^#{1,6}\s+/.test(rawLine) || /^[-*_]{3,}$/.test(rawLine)) continue;
+    const line = rawLine
+      .replace(/^(?:[-*•]\s+|\d+[.)]\s+)/, "")
+      .replace(/^(?:\*\*|__|[*_`])+(?=\[)/, "");
+    const m = /^\[(fact|open|conflict|superseded|entity|evidence)\](?:\*\*|__|[*_`])*\s*(.+)$/i.exec(line);
     if (!m) { problems.push(`untagged line: ${line.slice(0, 60)}`); continue; }
     const { stamp, kind } = TAG_TO_STAMP_KIND[m[1].toLowerCase()];
-    const body = m[2].trim();
+    const body = m[2].replace(/\*\*|__/g, "").trim();
     if (body.length < 12) { problems.push(`too-short line: ${body}`); continue; }
     if (/\b(the above|the user above|this turn|the plan|the evidence above|as discussed)\b/i.test(body)) {
       problems.push(`non-self-contained line: ${body.slice(0, 60)}`);

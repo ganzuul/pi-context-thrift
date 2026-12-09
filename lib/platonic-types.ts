@@ -243,7 +243,7 @@ export function extractRefs(text: string): string[] {
     refs.add(m.replace(/[),.;:]+$/, ""));
   }
   for (const m of String(text ?? "").match(/#[^\s,;)\]]+|\b(call|tool|req)[A-Za-z0-9_.:-]{2,}\b/g) ?? []) {
-    const clean = (m.startsWith("#") ? m.slice(1) : m).replace(/[.,;:!?)]+$/, "");
+    const clean = (m.startsWith("#") ? m.slice(1) : m).replace(/[.,;:!?)*_`]+$/, "");
     if (clean) refs.add(clean);
   }
   return [...refs].slice(0, 12);
