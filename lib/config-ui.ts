@@ -22,6 +22,7 @@ export const CONFIG_ROWS: ConfigRow[] = [
   { key: "emergencyFloorTokens", label: "emergency floor (used > win − this)", kind: "int", step: 500, min: 0 },
   { key: "emergencyCooldownMs", label: "emergency cooldown (ms, one-shot)", kind: "int", step: 5000, min: 0 },
   { key: "compactCooldownMs", label: "golden_compact cooldown (ms)", kind: "int", step: 1000, min: 0 },
+  { key: "evidenceTimeoutMs", label: "evidence call timeout (ms)", kind: "int", step: 5000, min: 1000 },
   { key: "recentThinkingKeep", label: "stage-1 thinking traces kept", kind: "int", step: 1, min: 0 },
   { key: "recentOutputKeep", label: "stage-1 tool outputs kept", kind: "int", step: 1, min: 0 },
   { key: "emergencyOutputKeep", label: "emergency outputs kept", kind: "int", step: 1, min: 1 },
