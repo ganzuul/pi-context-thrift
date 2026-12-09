@@ -88,7 +88,7 @@ function sameDatapoint(a: GoldenFact, b: GoldenFact): boolean {
   if (a.id === b.id) return true;
   if (!a.refs.length || !b.refs.length) return false;
   const as = new Set(a.refs);
-  return b.refs.some((r) => as.has(r));
+  return b.refs.some((r) => as.has(r) || (r.length >= 8 && a.refs.some((ar) => ar.startsWith(r) || (ar.length >= 8 && r.startsWith(ar)))));
 }
 
 export interface AlignmentResult {

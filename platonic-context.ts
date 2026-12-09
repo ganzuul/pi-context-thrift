@@ -326,7 +326,25 @@ export default function platonicContextExtension(pi: ExtensionAPI): void {
   pi.on("agent_settled", (_e, ctx) => {
     if (!state.cfg.enabled || !state.cfg.autoCheckpoint || state.active) return;
     const messages = liveMessages(ctx);
-    void commitCheckpoint(rt, ctx as EvidenceContext, messages, false, "knowledge", {}, { trigger: "idle" });
+    const epoch = state.epoch;
+    void commitCheckpoint(rt, ctx as EvidenceContext, messages, false, "knowledge", {}, { trigger: "idle" })
+      .then(async (entry) => {
+        if (entry || epoch !== state.epoch || state.active) return;
+        const win = (ctx as { model?: { contextWindow?: number } }).model?.contextWindow ?? 0;
+        const bands = fixedBands(win, state.pcfg);
+        const measured = state.kvAnchor?.tokens ?? 0;
+        if (win > 0 && measured >= bands.efficientCeiling) {
+          const ef = emergencyFold(
+            messages,
+            [...facts(), ...buildEmergencyFacts(messages, Date.now())],
+            EMERGENCY_LEVELS.length - 1,
+            state.pcfg.emergencyTailResultChars,
+            state.seq,
+            state.pcfg.emergencyOutputKeep,
+          );
+          await commitCheckpoint(rt, ctx as EvidenceContext, messages, true, "emergency", ef.payloads);
+        }
+      });
   });
 
   const abortIdle = () => { abortActive(rt, "user_input", "knowledge"); };

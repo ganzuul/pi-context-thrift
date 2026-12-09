@@ -1238,6 +1238,61 @@ const cfg = P.parsePlatonicConfig({ alignmentK: 2, minAlignment: 0.3 });
     fs.rmSync(cfgPath, { force: true });
   }
 
+  // ---- evidenceInput tool IDs, colon/prefix ref pairing, COMPACT-band idle fallback ----
+  {
+    const G = jiti(join(__dirname, "..", "golden-core.ts"));
+    const plan = G.collectCheckpoint([
+      { role: "user", content: [{ type: "text", text: "run tests" }], timestamp: 10 },
+      { role: "assistant", content: [{ type: "toolCall", id: "functions.bash:3", name: "bash", arguments: { command: "npm test" } }], timestamp: 11 },
+      { role: "toolResult", toolCallId: "functions.bash:3", toolName: "bash", content: [{ type: "text", text: "56 passed" }], timestamp: 12 },
+      { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "All 56 passed." }], timestamp: 13 },
+    ], Number.NEGATIVE_INFINITY, G.parseConfig({}));
+    check("collectCheckpoint: evidenceInput includes toolCallId on call and output",
+      plan.evidenceInput.includes("[tool-call] #functions.bash:3") && plan.evidenceInput.includes("[tool-output] #functions.bash:3"));
+
+    const X = [{ id: "x1", kind: "evidence", stamp: "fact", text: "bash #functions.bash:3 returned 56 passed", refs: ["functions.bash:3"], ts: 1 }];
+    const Ycolon = P.parseSummaryFacts("[fact] bash #functions.bash:3: npm test passed 56", 2);
+    check("extractRefs + alignment: pairs tool IDs with colons/dots",
+      P.mutualKnNAlignment(X, Ycolon.facts, 3).paired === 1);
+
+    const Xlong = [{ id: "x2", kind: "evidence", stamp: "fact", text: "bash #a1b2c3d4 returned ok", refs: ["a1b2c3d4e5f67890"], ts: 1 }];
+    const Yshort = P.parseSummaryFacts("[fact] bash #a1b2c3d4: command succeeded", 2);
+    check("sameDatapoint: pairs 8-char #id prefix with full toolCallId",
+      P.mutualKnNAlignment(Xlong, Yshort.facts, 3).paired === 1);
+
+    // COMPACT-band idle fallback: at >= efficientCeiling, failed gate falls through to emergency
+    const handlers = {};
+    platonic.default({ on(n, h) { (handlers[n] ||= []).push(h); }, registerTool() {}, registerCommand() {} });
+    const sid = `compact-fb-${Date.now()}`;
+    const ctx = {
+      cwd: "/tmp/platonic-compact-fb",
+      ui: { setStatus() {}, setWidget() {}, notify() {} },
+      model: { id: "tiny", provider: "mock", contextWindow: 131072 },
+      thinkingLevel: "off", isIdle: () => true,
+      modelRegistry: {
+        getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "k" }),
+        streamSimple: () => ({ result: async () => ({ stopReason: "stop", content: [{ type: "text", text: "[fact] bash #wrongid: unrelated" }] }) }),
+      },
+      sessionManager: {
+        getSessionId: () => sid, getSessionFile: () => `/tmp/${sid}.jsonl`, getCwd: () => "/tmp/platonic-compact-fb",
+        getBranch: () => [
+          { type: "message", message: { role: "user", content: [{ type: "text", text: "go" }], timestamp: 100 } },
+          { type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "realid99", name: "bash", arguments: {} }], timestamp: 101 } },
+          { type: "message", message: { role: "toolResult", toolCallId: "realid99", toolName: "bash", content: [{ type: "text", text: "OUT99" }], timestamp: 102 } },
+          { type: "message", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "done" }], timestamp: 103 } },
+        ],
+      },
+    };
+    await handlers.session_start[0]({}, ctx);
+    // seed kvAnchor in COMPACT band (126k / 131k; efficientCeiling = 131072 - 16000 = 115072)
+    handlers.message_end[0]({ message: { role: "assistant", timestamp: 99, usage: { input: 126000, output: 10 }, content: [] } }, ctx);
+    handlers.agent_settled[0]({}, ctx);
+    await new Promise((r) => setTimeout(r, 120));
+    const storeFile = path.join(AGENT, "golden-context", "sessions", sid, "golden.jsonl");
+    const hasEmergency = fs.existsSync(storeFile) && fs.readFileSync(storeFile, "utf8").includes('"mode":"emergency"');
+    check("agent_settled: falls through to emergency when COMPACT-band knowledge gate blocks", hasEmergency);
+  }
+
   const goodRun = await runTurn("[fact] bash #tCK1: make -j8 passed with 20 warnings in /src", "/tmp/platonic-good-turn");
   const ck = goodRun.lines.find((l) => l.kind === "checkpoint");
   check("adapter: dense evidence commits a checkpoint", !!ck);

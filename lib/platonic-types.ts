@@ -242,8 +242,9 @@ export function extractRefs(text: string): string[] {
   for (const m of String(text ?? "").match(/(?:[A-Za-z0-9_-]{2,}\/)+[A-Za-z0-9_.\/-]+|\/[A-Za-z0-9_.\/-]+/g) ?? []) {
     refs.add(m.replace(/[),.;:]+$/, ""));
   }
-  for (const m of String(text ?? "").match(/#[A-Za-z0-9_-]{1,}|\b(call|tool|req)[A-Za-z0-9_-]{2,}\b/g) ?? []) {
-    refs.add(m.startsWith("#") ? m.slice(1) : m);
+  for (const m of String(text ?? "").match(/#[^\s,;)\]]+|\b(call|tool|req)[A-Za-z0-9_.:-]{2,}\b/g) ?? []) {
+    const clean = (m.startsWith("#") ? m.slice(1) : m).replace(/[.,;:!?)]+$/, "");
+    if (clean) refs.add(clean);
   }
   return [...refs].slice(0, 12);
 }

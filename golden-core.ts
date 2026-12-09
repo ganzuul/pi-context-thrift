@@ -481,12 +481,15 @@ function serializeEvidenceInput(messages: AnyMessage[]): string {
       else if (REASONING_TYPES.has(b.type)) parts.push(`[thinking] ${(b as ThinkingContent).thinking ?? ""}`);
       else if (TOOLCALL_TYPES.has(b.type)) {
         const call = b as ToolCallBlock;
-        parts.push(`[tool-call] ${call.name ?? "tool"} ${oneLine(call.arguments)}`);
+        const tag = call.id ? ` #${call.id}` : "";
+        parts.push(`[tool-call]${tag} ${call.name ?? "tool"} ${oneLine(call.arguments)}`);
       }
     }
     if (msg.role === "toolResult") {
+      const tid = (msg as { toolCallId?: unknown }).toolCallId;
+      const tag = typeof tid === "string" && tid ? ` #${tid}` : "";
       for (const c of (Array.isArray(msg.content) ? (msg.content as Content[]) : [])) {
-        if (c && c.type === "text") parts.push(`[tool-output] ${c.text}`);
+        if (c && c.type === "text") parts.push(`[tool-output]${tag} ${c.text}`);
       }
     }
   }
