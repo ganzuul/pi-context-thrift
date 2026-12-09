@@ -493,7 +493,12 @@ function serializeEvidenceInput(messages: AnyMessage[]): string {
       }
     }
   }
-  return clampMiddle(parts.join("\n"), EVIDENCE_INPUT_MAX_CHARS);
+  const joined = parts.join("\n");
+  if (joined.length <= EVIDENCE_INPUT_MAX_CHARS) return joined;
+  // Clamp each part individually first so every [tool-call] #id and [tool-output] #id
+  // header survives instead of middle tools being deleted wholesale.
+  const perPart = Math.max(240, Math.floor(EVIDENCE_INPUT_MAX_CHARS / Math.max(1, parts.length)));
+  return clampMiddle(parts.map((p) => clampMiddle(p, perPart)).join("\n"), EVIDENCE_INPUT_MAX_CHARS);
 }
 
 

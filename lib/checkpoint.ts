@@ -10,6 +10,7 @@ import {
   extractTranscriptFacts,
   parseSummaryFacts,
   payloadsFromEntries,
+  refMatchesId,
   renderPlatonicView,
   safeUi,
 } from "../platonic-core.ts";
@@ -232,7 +233,7 @@ export async function commitCheckpoint(
         allow: true, score: gate.alignment.score, k: state.pcfg.alignmentK, reasons: [],
         nullScore: gate.alignment.nullScore, margin: (gate.alignment.nullScore !== undefined) ? gate.alignment.score - gate.alignment.nullScore : undefined,
         citedToolIds: gate.citedToolIds, uncitedToolIds: gate.uncitedToolIds,
-        influenceFraction: gate.influenceFraction, certifiedToolIds: gate.certifiedToolIds.filter((id) => visibleAfter.has(id)),
+        influenceFraction: gate.influenceFraction, certifiedToolIds: gate.certifiedToolIds.filter((id) => [...visibleAfter].some((v) => refMatchesId(v, id))),
       },
     };
     recordEvidence(state, trigger, "committed", Date.now() - t0, evUsage);

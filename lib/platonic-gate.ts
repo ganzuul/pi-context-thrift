@@ -1,6 +1,6 @@
 import type { AnyMessage } from "../golden-core";
 import {
-  deriveDrawer, extractRefs, makeFactId, textBlocks, toolCallIds, tsOf,
+  deriveDrawer, extractRefs, makeFactId, refMatchesId, textBlocks, toolCallIds, tsOf,
   type FactKind, type GoldenFact, type PlatonicConfig, type Stamp,
 } from "./platonic-types";
 
@@ -87,8 +87,7 @@ function nearest(facts: GoldenFact[], query: GoldenFact, k: number): GoldenFact[
 function sameDatapoint(a: GoldenFact, b: GoldenFact): boolean {
   if (a.id === b.id) return true;
   if (!a.refs.length || !b.refs.length) return false;
-  const as = new Set(a.refs);
-  return b.refs.some((r) => as.has(r) || (r.length >= 8 && a.refs.some((ar) => ar.startsWith(r) || (ar.length >= 8 && r.startsWith(ar)))));
+  return b.refs.some((r) => a.refs.some((ar) => refMatchesId(ar, r)));
 }
 
 export interface AlignmentResult {
@@ -163,9 +162,11 @@ export function extractTranscriptFacts(messages: AnyMessage[], baseTs = 0): Extr
     if (m.role === "toolResult") {
       const tr = m as AnyMessage & { toolCallId?: string; toolName?: string };
       const id = typeof tr.toolCallId === "string" ? tr.toolCallId : "";
-      if (id) toolIds.push(id);
       const verbatim = texts.join("\n").trim();
-      if (id && verbatim) payloads[id] = verbatim;
+      if (id) {
+        toolIds.push(id);
+        payloads[id] = verbatim || "(empty)";
+      }
       if (id && verbatim) {
         const name = typeof tr.toolName === "string" ? tr.toolName : "tool";
         const excerpt = verbatim.length > 280 ? `${verbatim.slice(0, 277)}…` : verbatim;
@@ -255,7 +256,9 @@ export function parseSummaryFacts(text: string, ts: number): ValidationResult {
   const facts: GoldenFact[] = [];
   const problems: string[] = [];
   const lines = String(text ?? "").split("\n").map((l) => l.trim()).filter(Boolean);
-  for (const line of lines) {
+  for (const rawLine of lines) {
+    if (/^```/.test(rawLine)) continue;
+    const line = rawLine.replace(/^(?:[-*•]\s+|\d+[.)]\s+)/, "");
     const m = /^\[(fact|open|conflict|superseded|entity|evidence)\]\s*(.+)$/i.exec(line);
     if (!m) { problems.push(`untagged line: ${line.slice(0, 60)}`); continue; }
     const { stamp, kind } = TAG_TO_STAMP_KIND[m[1].toLowerCase()];
@@ -376,7 +379,7 @@ export function citedToolIds(
   const ids = transcript.toolIds.length ? transcript.toolIds : [...transcript.payloads ? Object.keys(transcript.payloads) : []];
   const cited = new Set<string>(), uncited = new Set<string>();
   for (const id of ids) {
-    const refs = citing.some((f) => f.refs.includes(id));
+    const refs = citing.some((f) => f.refs.some((r) => refMatchesId(r, id)));
     const selfOnly = citing.some((f) => f.source?.toolId === id && f.refs.length === 1);
     (refs && !selfOnly ? cited : uncited).add(id);
   }
@@ -392,7 +395,7 @@ export function isCertified(
   visibleRefs?: ReadonlySet<string>,
 ): boolean {
   if (!payloads[id]) return false;
-  if (visibleRefs && !visibleRefs.has(id)) return false;
-  return facts.some((f) => f.refs.includes(id)) && !facts.some((f) => f.source?.toolId === id && f.refs.length === 1);
+  if (visibleRefs && ![...visibleRefs].some((r) => refMatchesId(r, id))) return false;
+  return facts.some((f) => f.refs.some((r) => refMatchesId(r, id))) && !facts.some((f) => f.source?.toolId === id && f.refs.length === 1);
 }
 

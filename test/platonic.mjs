@@ -1291,6 +1291,44 @@ const cfg = P.parsePlatonicConfig({ alignmentK: 2, minAlignment: 0.3 });
     const storeFile = path.join(AGENT, "golden-context", "sessions", sid, "golden.jsonl");
     const hasEmergency = fs.existsSync(storeFile) && fs.readFileSync(storeFile, "utf8").includes('"mode":"emergency"');
     check("agent_settled: falls through to emergency when COMPACT-band knowledge gate blocks", hasEmergency);
+
+    // Per-item clamping: 5 large (20KB) tool outputs still preserve every #id in evidenceInput
+    const bigMsgs = [];
+    for (let i = 1; i <= 5; i++) {
+      bigMsgs.push({ role: "assistant", content: [{ type: "toolCall", id: `big_${i}`, name: "read", arguments: { path: `f${i}` } }], timestamp: i * 10 });
+      bigMsgs.push({ role: "toolResult", toolCallId: `big_${i}`, toolName: "read", content: [{ type: "text", text: `H${i}: ` + "x".repeat(20_000) }], timestamp: i * 10 + 1 });
+    }
+    bigMsgs.push({ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "done" }], timestamp: 99 });
+    const bigPlan = G.collectCheckpoint(bigMsgs, Number.NEGATIVE_INFINITY, G.parseConfig({}));
+    check("collectCheckpoint: per-item clamping preserves all #ids across huge outputs",
+      [1, 2, 3, 4, 5].every((i) => bigPlan.evidenceInput.includes(`[tool-output] #big_${i}`)));
+
+    // Empty tool output does not fail compactionGate with missing payload
+    const emptyTr = P.extractTranscriptFacts([
+      { role: "toolResult", toolCallId: "empty_1", toolName: "bash", content: [{ type: "text", text: "" }], timestamp: 1 },
+    ], 1);
+    const emptyGate = P.compactionGate({
+      transcript: emptyTr,
+      summary: P.parseSummaryFacts("[fact] bash #empty_1: command exited 0 cleanly", 2),
+      cfg: P.parsePlatonicConfig({}),
+    });
+    check("compactionGate: empty tool output stores (empty) payload and passes gate",
+      emptyTr.payloads.empty_1 === "(empty)" && emptyGate.allow === true);
+
+    // Markdown bullets and code fences in evidence summary are accepted
+    const bulletSummary = P.parseSummaryFacts("```\n- [fact] bash #b1: tests passed cleanly\n2. [open] read #b2: config still unverified\n```", 1);
+    check("parseSummaryFacts: accepts markdown bullets and ignores code fences",
+      bulletSummary.ok === true && bulletSummary.facts.length === 2);
+
+    // 8-char prefix certifies full toolCallId in citedToolIds and isCertified
+    const prefTr = P.extractTranscriptFacts([
+      { role: "toolResult", toolCallId: "a1b2c3d4e5f67890", toolName: "bash", content: [{ type: "text", text: "OK" }], timestamp: 1 },
+    ], 1);
+    const prefSum = P.parseSummaryFacts("[fact] bash #a1b2c3d4: build passed cleanly", 2);
+    const prefGate = P.compactionGate({ transcript: prefTr, summary: prefSum, cfg: P.parsePlatonicConfig({}) });
+    check("citedToolIds + isCertified: 8-char #id prefix certifies full toolCallId",
+      prefGate.certifiedToolIds.includes("a1b2c3d4e5f67890") &&
+      P.isCertified("a1b2c3d4e5f67890", prefSum.facts, prefTr.payloads, new Set(["a1b2c3d4"])));
   }
 
   const goodRun = await runTurn("[fact] bash #tCK1: make -j8 passed with 20 warnings in /src", "/tmp/platonic-good-turn");

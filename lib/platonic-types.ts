@@ -249,6 +249,12 @@ export function extractRefs(text: string): string[] {
   return [...refs].slice(0, 12);
 }
 
+/** Match a ref against a toolCallId (exact, or 8+-char prefix in either direction). */
+export function refMatchesId(ref: string, id: string): boolean {
+  if (ref === id) return true;
+  return (ref.length >= 8 && id.startsWith(ref)) || (id.length >= 8 && ref.startsWith(id));
+}
+
 export interface Extracted {
   facts: GoldenFact[];
   payloads: Record<string, string>;
