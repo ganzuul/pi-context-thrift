@@ -144,13 +144,13 @@ export function contextStatusText(s: ContextStatusInput): string {
   const pin = canRemember ? "pin verified facts with golden_remember" : "record verified facts in your reply";
   const advise = critical
     ? canCompact
-      ? `EMERGENCY (${usedTok}/${s.window} tok, <${s.window - usedTok} left): call golden_compact(mode=emergency) NOW, then write a hindsight note to yourself (golden_remember kind=open) on what to do earlier next time; stop re-verifying.`
-      : `EMERGENCY: context nearly full — keep output small, ${pin}; compaction is automatic.`
+      ? `EMERGENCY (${usedTok}/${s.window} tok, <${s.window - usedTok} left): call golden_compact(mode=emergency) NOW and stop re-verifying.`
+      : `EMERGENCY: context nearly full — keep output small; compaction is automatic.`
     : compacting
       ? canCompact
         ? `COMPACT (${usedTok}/${s.window} tok): call golden_compact(mode=knowledge), then ${pin}.`
         : `COMPACT: context filling — ${pin}; compaction is automatic.`
-      : `OK (${usedTok}/${s.window} tok): continue, and ${pin} instead of re-reading them.`;
+      : `OK (${usedTok}/${s.window} tok): context healthy; no compaction action needed.`;
   return [
     "<context-status harness='telemetry, not a user message and not a turn; it needs no reply; finish the turn on the real task' role='note'>",
     `window=${s.window || "?"} measured=${used} wire≈${s.wireTokens}${s.window ? ` (${pct}%)` : ""} budget≈${s.budgetTokens}`,
@@ -192,7 +192,7 @@ export function noOutputStreak(messages: AnyMessage[]): number {
     const arr = Array.isArray(assist[i].content) ? assist[i].content : [];
     const texts = (arr as { type?: string; text?: string }[]).filter((b) => b?.type === "text" && typeof b?.text === "string").map((b) => b.text as string).join("");
     const names = (arr as { type?: string; name?: string }[]).filter((b) => b?.type === "toolCall").map((b) => b?.name ?? "");
-    const madeOutput = names.includes("write") || names.includes("edit") || names.includes("golden_remember"); // a progress/pin turn isn't no-output
+    const madeOutput = names.includes("write") || names.includes("edit");
     const hasAnswer = texts.trim() !== "" && names.length === 0;
     const emittedBreak = texts.includes("<loop_break/>");
     if (madeOutput || hasAnswer || emittedBreak) break;

@@ -221,7 +221,7 @@ const cfg = P.parsePlatonicConfig({ alignmentK: 2, minAlignment: 0.3 });
   const measuredLow = P.contextStatusText({ ...base, wireTokens: 60000, measuredPercent: 25 });
   check("telemetry trusts measured usage over the inflated emergency estimate",
     /OK \(/.test(measuredLow) && !/EMERGENCY/.test(measuredLow));
-  check("telemetry advises pinning verified facts when healthy", /golden_remember/.test(ok));
+  check("healthy telemetry does not nag to pin facts", !/golden_remember/.test(ok));
   check("telemetry is marked as a harness note, not a user instruction", /harness='telemetry, not a user message/.test(ok));
 
 // ---- v0.4 schema split: stamp ≠ kind ≠ drawer; [fact] preserved ----
@@ -329,12 +329,15 @@ const cfg = P.parsePlatonicConfig({ alignmentK: 2, minAlignment: 0.3 });
   const factsAll = [{ id: "F1", kind: "evidence", text: "x", refs: ["t1"], ts: 1 }, { id: "F2", kind: "evidence", text: "y", refs: ["t2"], ts: 2 }];
   const r = P.applyPlatonicEjection(m, { tailKeepToolResults: 4, recentThinkingKeep: 2, recentOutputKeep: 1 }, new Set(), cov, factsAll);
   check("stage-1 keeps recent thinking traces", (m[0].content.find((b) => b.type === "thinking")) && r.messages[0].content.some((b) => b.type === "thinking"));
-  // problem-solving scaffolding in golden prefix
-  const rendered = P.renderPlatonic(factsAll, P.parsePlatonicConfig({}));
-  check("<problem-solving> scaffolding in golden prefix", rendered.includes("<problem-solving>") && rendered.includes("Chunk the work"));
-  check("scaffolding includes loop-catch + memory consolidation + no-reverify",
+  // default <golden> omits <problem-solving> / <off-ramp-checklist> (SPEC §5.2 brevity); opt-in scaffolding includes them
+  const renderedDefault = P.renderPlatonic(factsAll, P.parsePlatonicConfig({}));
+  check("default <golden> omits <problem-solving> and <off-ramp-checklist>",
+    !renderedDefault.includes("<problem-solving>") && !renderedDefault.includes("<off-ramp-checklist>"));
+  const rendered = P.renderPlatonic(factsAll, P.parsePlatonicConfig({ scaffolding: true }));
+  check("opt-in scaffolding includes <problem-solving> in golden prefix", rendered.includes("<problem-solving>") && rendered.includes("Chunk the work"));
+  check("opt-in scaffolding includes loop-catch + memory consolidation + no-reverify",
     /loop_break/.test(rendered) && /consolidate pinned memories/.test(rendered) && /do not re-verify/.test(rendered));
-  check("scaffolding does not break strict prefix growth", P.renderPlatonic(factsAll, P.parsePlatonicConfig({})).startsWith(P.renderPlatonic(factsAll.slice(0,1), P.parsePlatonicConfig({})).split("- F1")[0]));
+  check("scaffolding does not break strict prefix growth", P.renderPlatonic(factsAll, P.parsePlatonicConfig({ scaffolding: true })).startsWith(P.renderPlatonic(factsAll.slice(0,1), P.parsePlatonicConfig({ scaffolding: true })).split("- F1")[0]));
 }
 
 // ---- gated subagent return + deletionReason + dead-end + per-task accounting (v4) ----
@@ -378,8 +381,8 @@ const cfg = P.parsePlatonicConfig({ alignmentK: 2, minAlignment: 0.3 });
     /OK \(/.test(P.contextStatusText({ window: 64000, wireTokens: 46000, measuredTokens: 46000, budgetTokens: 0, payloads: 0, emergencyActive: false, efficientCeiling: 48000, emergencyFloor: 60000 })));
   check("fixed-buffer telemetry: 50k is COMPACT",
     /COMPACT \(/.test(P.contextStatusText({ window: 64000, wireTokens: 50000, measuredTokens: 50000, budgetTokens: 0, payloads: 0, emergencyActive: false, efficientCeiling: 48000, emergencyFloor: 60000 })));
-  check("fixed-buffer telemetry: 61k is EMERGENCY + hindsight",
-    /EMERGENCY \(/.test(P.contextStatusText({ window: 64000, wireTokens: 61000, measuredTokens: 61000, budgetTokens: 0, payloads: 0, emergencyActive: true, efficientCeiling: 48000, emergencyFloor: 60000 })) && /hindsight/.test(P.contextStatusText({ window: 64000, wireTokens: 61000, measuredTokens: 61000, budgetTokens: 0, payloads: 0, emergencyActive: true, efficientCeiling: 48000, emergencyFloor: 60000 })));
+  check("fixed-buffer telemetry: 61k is EMERGENCY (no hindsight nag)",
+    /EMERGENCY \(/.test(P.contextStatusText({ window: 64000, wireTokens: 61000, measuredTokens: 61000, budgetTokens: 0, payloads: 0, emergencyActive: true, efficientCeiling: 48000, emergencyFloor: 60000 })) && !/hindsight/i.test(P.contextStatusText({ window: 64000, wireTokens: 61000, measuredTokens: 61000, budgetTokens: 0, payloads: 0, emergencyActive: true, efficientCeiling: 48000, emergencyFloor: 60000 })));
   // minKeep protects at least N recent outputs even at the most aggressive level
   const msgs = [
     { role: "toolResult", toolCallId: "a", toolName: "bash", content: [{ type: "text", text: "A" }], timestamp: 1 },
@@ -388,8 +391,8 @@ const cfg = P.parsePlatonicConfig({ alignmentK: 2, minAlignment: 0.3 });
   ];
   const f = P.emergencyFold(msgs, [], 2, 2000, 0, 1);
   check("emergency minKeep keeps >=1 recent output", f.messages[2].content[0].text === "C");
-  const r = P.renderPlatonic([{ id: "F1", kind: "decision", text: "x", refs: [], ts: 1 }], P.parsePlatonicConfig({}));
-  check("<off-ramp-checklist> in golden + golden_task_end + phase/operation done",
+  const r = P.renderPlatonic([{ id: "F1", kind: "decision", text: "x", refs: [], ts: 1 }], P.parsePlatonicConfig({ scaffolding: true }));
+  check("opt-in <off-ramp-checklist> in golden + golden_task_end + phase/operation done",
     r.includes("<off-ramp-checklist>") && r.includes("golden_task_end") && r.includes("Operation done when"));
 }
 
@@ -470,7 +473,10 @@ const cfg = P.parsePlatonicConfig({ alignmentK: 2, minAlignment: 0.3 });
   }
   const platonic = harness();
   check("index.ts registers golden_recall", !!platonic.tools.golden_recall);
-  check("index.ts registers golden_note", !!platonic.tools.golden_note);
+  check("index.ts registers 3-tool default core (recall, remember, compact)",
+    !!platonic.tools.golden_recall && !!platonic.tools.golden_remember && !!platonic.tools.golden_compact);
+  check("index.ts omits ceremony tools by default (note, task_*, subagent_return)",
+    !platonic.tools.golden_note && !platonic.tools.golden_task_start && !platonic.tools.golden_task_end && !platonic.tools.golden_subagent_return);
   check("index.ts registers /golden-config dialog", !!platonic.commands["golden-config"]);
   check("index.ts registers /golden-cache", !!platonic.commands["golden-cache"]);
   check("index.ts registers golden-alignment", !!platonic.commands["golden-alignment"]);
@@ -580,14 +586,19 @@ const cfg = P.parsePlatonicConfig({ alignmentK: 2, minAlignment: 0.3 });
     }
     const lastMsg = contextResult?.messages?.at(-1);
     check("context hook does NOT append a telemetry user-message", !(lastMsg?.content?.[0]?.text ?? "").startsWith("<context-status"));
-    // telemetry now injected as SYSTEM-role by context_with_system
-    const cws = await handlers.context_with_system?.[0]?.({ messages: contextResult?.messages ?? [] }, ctx);
+    // telemetry is suppressed at low occupancy, and injected as SYSTEM-role when pressure/off-wire warrants it
+    const cwsLow = await handlers.context_with_system?.[0]?.({ messages: contextResult?.messages ?? [] }, ctx);
+    check("context_with_system omits <context-status> at low occupancy with 0 off-wire payloads",
+      !cwsLow?.messages?.some((m) => /<context-status/.test(String(m?.content ?? ""))));
+    ctx.getContextUsage = () => ({ percent: 82 });
+    const ctxHigh = await handlers.context[0]({ messages: [{ role: "user", content: [{ type: "text", text: "hi" }], timestamp: 1 }] }, ctx);
+    const cws = await handlers.context_with_system?.[0]?.({ messages: ctxHigh?.messages ?? [] }, ctx);
     const lastCws = cws?.messages?.at(-1);
-    check("context_with_system appends telemetry as SYSTEM role (not a user turn)",
+    check("context_with_system appends telemetry as SYSTEM role under pressure (not a user turn)",
       lastCws?.role === "system" && /<context-status/.test(lastCws?.content ?? ""));
     check("telemetry note only names registered tools",
-      /golden_remember/.test(String(lastCws?.content ?? "")) &&
       (!/golden_compact/.test(String(lastCws?.content ?? "")) || !!tools.golden_compact));
+    ctx.getContextUsage = undefined;
 
     // WP0: message_end writes render/cache attribution next to the session store.
     const cacheLogs = [];
@@ -637,6 +648,7 @@ const cfg = P.parsePlatonicConfig({ alignmentK: 2, minAlignment: 0.3 });
       ui: { setStatus() {}, setWidget() {}, notify() {} },
       model: { id: "tiny", provider: "mock", contextWindow: 64000 },
       thinkingLevel: "off", isIdle: () => true,
+      getContextUsage: () => ({ percent: 80 }),
       modelRegistry: { getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "k" }), streamSimple: () => ({ result: async () => ({ content: [] }) }) },
       sessionManager: { getBranch: () => [] },
     };
@@ -741,7 +753,7 @@ const cfg = P.parsePlatonicConfig({ alignmentK: 2, minAlignment: 0.3 });
     const files = stores().filter((f) => f.includes("--tmp-platonic-compact-emergency--"));
     const ck = files.flatMap((f) => fs.readFileSync(f, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)))
       .find((l) => l.kind === "checkpoint");
-    check("emergency note prompts a hindsight note", /HINDSIGHT/.test(res.content[0].text));
+    check("emergency note omits hindsight nag", !/HINDSIGHT/.test(res.content[0].text));
     check("emergency tool path stores a gated-as-emergency checkpoint with verbatim payload",
       ck?.gate?.allow === false && ck?.payloads?.e1 === "EMERG OK");
   }
@@ -1178,6 +1190,52 @@ const cfg = P.parsePlatonicConfig({ alignmentK: 2, minAlignment: 0.3 });
     }
     check("store: unreadable store refuses append", blocked);
     fs.rmSync(cwdDir, { recursive: true, force: true });
+  }
+
+  // ---- scrappy defaults, opt-in tools, dedup, deadEndSig, noOutputStreak ----
+  {
+    check("validateConfig: accepts boolean opt-in flags (scaffolding, taskTools, noteTool)",
+      P.validateConfig({ platonic: { scaffolding: true, taskTools: true, noteTool: true } }).length === 0);
+    check("noOutputStreak: golden_remember alone does not reset the no-output streak",
+      P.noOutputStreak([
+        { role: "assistant", content: [{ type: "toolCall", id: "r1", name: "golden_remember", arguments: { text: "x" } }] },
+        { role: "assistant", content: [{ type: "toolCall", id: "r2", name: "read", arguments: { path: "a" } }] },
+      ]) === 2);
+
+    const cfgDir = path.join(AGENT, "golden-context");
+    const cfgPath = path.join(cfgDir, "config.json");
+    fs.mkdirSync(cfgDir, { recursive: true });
+    fs.writeFileSync(cfgPath, JSON.stringify({ platonic: { taskTools: true, noteTool: true } }));
+    const handlers = {}, tools = {};
+    platonic.default({ on(n, h) { (handlers[n] ||= []).push(h); }, registerTool(t) { tools[t.name] = t; }, registerCommand() {} });
+    check("opt-in taskTools + noteTool registers all 7 tools",
+      !!tools.golden_note && !!tools.golden_task_start && !!tools.golden_task_end && !!tools.golden_subagent_return);
+    const sid = `scrappy-${Date.now()}`;
+    const ctx = {
+      cwd: "/tmp/platonic-scrappy",
+      ui: { setStatus() {}, setWidget() {}, notify() {} },
+      sessionManager: { getSessionId: () => sid, getSessionFile: () => `/tmp/${sid}.jsonl`, getCwd: () => "/tmp/platonic-scrappy", getBranch: () => [] },
+    };
+    await handlers.session_start[0]({}, ctx);
+    const p1 = await tools.golden_remember.execute("d1", { text: "ENERGY_LABEL_STATE_PATH must be isolated per test in /tmp/test.ts" }, undefined, undefined, ctx);
+    const p2 = await tools.golden_remember.execute("d2", { text: "ENERGY_LABEL_STATE_PATH must be isolated per test in /tmp/test.ts" }, undefined, undefined, ctx);
+    check("golden_remember: duplicate fact is a no-op (already covered)",
+      p1.details?.ok === true && p2.details?.noop === true && p2.details?.reason === "duplicate");
+
+    // deadEndSig: message_end records toolCallId -> (name, args), and context_with_system catches the retry
+    handlers.message_end[0]({
+      message: { role: "assistant", content: [{ type: "toolCall", id: "fail1", name: "bash", arguments: { command: "false" } }] },
+    }, ctx);
+    handlers.message_end[0]({
+      message: { role: "toolResult", toolCallId: "fail1", toolName: "bash", isError: true, content: [{ type: "text", text: "exit 1" }] },
+    }, ctx);
+    const cwsDead = handlers.context_with_system[0]({
+      messages: [{ role: "assistant", content: [{ type: "toolCall", id: "retry1", name: "bash", arguments: { command: "false" } }] }],
+    }, ctx);
+    check("deadEndSig: catches a retried failing tool call across message_end -> context_with_system",
+      cwsDead?.messages?.some((m) => /re-entering a recorded dead-end/.test(String(m?.content ?? ""))));
+
+    fs.rmSync(cfgPath, { force: true });
   }
 
   const goodRun = await runTurn("[fact] bash #tCK1: make -j8 passed with 20 warnings in /src", "/tmp/platonic-good-turn");

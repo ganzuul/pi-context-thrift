@@ -34,7 +34,8 @@ const CHECKLIST =
   "Operation done when: all phases done AND final verification passes. Then: golden_task_end(status=done) with a final card; stop.\n" +
   "Do not re-verify a settled fact; recall it. Do not re-read a removed source; golden_recall it.\n" +
   "</off-ramp-checklist>";
-const STATIC = PREAMBLE + "\n\n" + PROBLEM_SOLVING + "\n\n" + CHECKLIST + "\n";
+const STATIC_BASE = PREAMBLE + "\n";
+const STATIC_SCAFFOLDING = PREAMBLE + "\n\n" + PROBLEM_SOLVING + "\n\n" + CHECKLIST + "\n";
 
 /** Fold the oldest facts into one dense digest fact (never lose their coordinates). */
 export function digestFacts(facts: GoldenFact[], ts: number): GoldenFact {
@@ -113,12 +114,13 @@ export function renderPlatonicView(facts: GoldenFact[], cfg: PlatonicConfig): Re
   if (raw.length) lines.push(`- [golden] ${raw.length} raw tool output(s) captured off-wire; use golden_recall('<id>') for the exact body`);
   const noteBlock = notes.length ? `\n- [golden] low-priority notes (deviations/assumptions):\n` + notes.map((f) => `  - ${f.text.slice(0, cfg.maxFactLineChars)}`).join("\n") : "";
   const noteIds = notes.map((f) => f.id);
+  const header = cfg.scaffolding ? STATIC_SCAFFOLDING : STATIC_BASE;
   let text: string;
   let renderedIds: string[];
   let digestIds: string[] = [];
   let visibleRefs: string[];
   if (lines.length <= cfg.maxFactLines) {
-    text = `${STATIC}${lines.join("\n")}${noteBlock}`;
+    text = `${header}${lines.join("\n")}${noteBlock}`;
     renderedIds = ordered.map((f) => f.id);
     visibleRefs = ordered.flatMap((f) => f.refs.slice(0, maxFactRefs));
   } else {
@@ -129,7 +131,7 @@ export function renderPlatonicView(facts: GoldenFact[], cfg: PlatonicConfig): Re
     // wire. Keep the digest input and the dropped-line set identical.
     const digestSource = ordered.slice(0, Math.min(drop, ordered.length));
     const folded = digestFacts(digestSource, digestSource[digestSource.length - 1]?.ts ?? Date.now());
-    text = `${STATIC}${lines.slice(drop).join("\n")}\n- ${folded.id} [${factLabel(folded)}] ${folded.text}${refsSuffix(folded, maxDigestRefs)}${noteBlock}`;
+    text = `${header}${lines.slice(drop).join("\n")}\n- ${folded.id} [${factLabel(folded)}] ${folded.text}${refsSuffix(folded, maxDigestRefs)}${noteBlock}`;
     renderedIds = ordered.slice(Math.min(drop, ordered.length)).map((f) => f.id);
     digestIds = digestSource.map((f) => f.id);
     visibleRefs = [

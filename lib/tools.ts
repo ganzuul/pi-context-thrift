@@ -15,6 +15,7 @@ import {
   emptyTask,
   endTask,
   extractTranscriptFacts,
+  factKernel,
   parseSummaryFacts,
   payloadsFromEntries,
   subagentReturnGate,
@@ -55,10 +56,9 @@ export function registerTools(pi: ExtensionAPI, rt: Runtime): void {
     name: "golden_remember",
     label: "Pin a verified fact into the golden task model",
     description:
-      "Store a fact you have already verified so you do not have to re-derive it later. " +
-      "Use for confirmed API signatures, paths, decisions, and settled results. " +
-      "Facts are rendered in the <golden> task model on every future turn.",
-    promptSnippet: "Pin an already-verified fact into durable golden context.",
+      "Last-resort pin for non-obvious runtime constraints or dead-ends NOT in repo files/README/git " +
+      "that must survive compaction. Do NOT call on short/healthy tasks or duplicate file contents or your final reply.",
+    promptSnippet: "Pin an unwritten constraint or dead-end ONLY when needed across compaction (not repo/README facts).",
     parameters: Type.Object({
       text: Type.String({ description: "Dense, absolute, self-contained fact — name files, symbols, line numbers, values." }),
       kind: Type.Optional(Type.Union([
@@ -83,6 +83,11 @@ export function registerTools(pi: ExtensionAPI, rt: Runtime): void {
       if (!parsed.ok) {
         return { content: [{ type: "text", text: `golden_remember rejected: ${parsed.reason ?? "invalid fact"}` }], details: { ok: false } } as never;
       }
+      const candidate = parsed.facts[0];
+      const existing = facts();
+      if (candidate && existing.some((f) => f.id === candidate.id || factKernel(candidate, f) >= 0.85)) {
+        return { content: [{ type: "text", text: `golden_remember: already covered (${candidate.id}).` }], details: { ok: true, noop: true, reason: "duplicate", id: candidate.id } } as never;
+      }
       const entry: PEntry = {
         seq: state.seq++, ts: Date.now(), kind: "record", text, spend: [],
         facts: parsed.facts.map((f) => ({ ...f, source: { ...(f.source ?? {}), memory: true } })), // tag explicit memory for rotation
@@ -102,11 +107,11 @@ export function registerTools(pi: ExtensionAPI, rt: Runtime): void {
     name: "golden_compact",
     label: "Compact the current context on demand",
     description:
-      "Run golden compaction now. Use when context telemetry says HIGH or CRITICAL. " +
+      "Run golden compaction ONLY when <context-status> says COMPACT or EMERGENCY (never on healthy turns). " +
       "mode=knowledge (default) does the gated evidence pass; mode=emergency is the " +
       "aggressive full-window fold. Idempotent: repeated calls within the cooldown, or " +
       "with no new work since the last checkpoint, do nothing.",
-    promptSnippet: "Compact context now (knowledge or emergency mode).",
+    promptSnippet: "Compact context ONLY when <context-status> says COMPACT or EMERGENCY.",
     parameters: Type.Object({
       mode: Type.Optional(Type.Union([Type.Literal("knowledge"), Type.Literal("emergency")],
         { description: "knowledge = gated evidence pass; emergency = aggressive overflow fold" })),
@@ -144,7 +149,7 @@ export function registerTools(pi: ExtensionAPI, rt: Runtime): void {
         const allFacts = [...facts(), ...buildEmergencyFacts(messages, now)];
         const ef = emergencyFold(messages, allFacts, EMERGENCY_LEVELS.length - 1, state.pcfg.emergencyTailResultChars, state.seq, state.pcfg.emergencyOutputKeep);
         entry = await commitCheckpoint(rt, ctx as EvidenceContext, messages, true, "emergency", ef.payloads);
-        note = `emergency fold: ${ef.ejected} result(s) collapsed, ${ef.trimmed} clipped, ${ef.reasoningStripped} reasoning block(s) stripped. HINDSIGHT: write a golden_remember(kind=open) note on what to do earlier next time to avoid this emergency.`;
+        note = `emergency fold: ${ef.ejected} result(s) collapsed, ${ef.trimmed} clipped, ${ef.reasoningStripped} reasoning block(s) stripped.`;
       } else {
         entry = await commitCheckpoint(rt, ctx as EvidenceContext, messages, true, "knowledge", {}, { signal: toolSignal, trigger: "tool" });
         const g = state.lastGate;
@@ -169,7 +174,7 @@ export function registerTools(pi: ExtensionAPI, rt: Runtime): void {
     },
   });
 
-  pi.registerTool({
+  if (state.pcfg.noteTool) pi.registerTool({
     name: "golden_note",
     label: "Low-priority note to self",
     description: "Record a deviation, assumption, or caveat (e.g. 'col validated as integer ≥0, not positive') at LOW priority. Notes carry forward in a compact low-priority block, never as durable facts, and are dropped first under render pressure.",
@@ -189,7 +194,7 @@ export function registerTools(pi: ExtensionAPI, rt: Runtime): void {
     },
   });
 
-  pi.registerTool({
+  if (state.pcfg.taskTools) pi.registerTool({
     name: "golden_task_start",
     label: "Start a per-task accounting span",
     description: "Begin a task; per-task context accounting starts. Returns taskId.",
@@ -200,7 +205,7 @@ export function registerTools(pi: ExtensionAPI, rt: Runtime): void {
     },
   });
 
-  pi.registerTool({
+  if (state.pcfg.taskTools) pi.registerTool({
     name: "golden_task_end",
     label: "End a task; stage out task context, keep only its card",
     description: "Finish the current task. Optionally return a coherent gated card (dense [stamp] line + refs). Task accounting is finalized; task-scoped context is staged out; only pinned + card carry forward; ledger appended to golden.tasks.jsonl.",
@@ -232,7 +237,7 @@ export function registerTools(pi: ExtensionAPI, rt: Runtime): void {
     },
   });
 
-  pi.registerTool({
+  if (state.pcfg.taskTools) pi.registerTool({
     name: "golden_subagent_return",
     label: "Return a coherent gated card from a subagent",
     description: "A subagent returns one coherent dense card ([stamp] + absolute text + refs + #ids). A return-gate validates it before parent stages it out; verbatim payloads stay off-wire. Mark conflict/open/superseded; don't drop dead-ends.",

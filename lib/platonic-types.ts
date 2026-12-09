@@ -95,6 +95,12 @@ export interface PlatonicConfig {
   valueGamma: number;
   /** v0.4 β idle target occupancy. */
   idleOccupancyTarget: number;
+  /** Opt-in: include <problem-solving> + <off-ramp-checklist> scaffolding in <golden>. */
+  scaffolding: boolean;
+  /** Opt-in: register golden_task_start, golden_task_end, golden_subagent_return. */
+  taskTools: boolean;
+  /** Opt-in: register golden_note. */
+  noteTool: boolean;
 }
 
 export const DEFAULT_PLATONIC_CONFIG: PlatonicConfig = {
@@ -118,6 +124,9 @@ export const DEFAULT_PLATONIC_CONFIG: PlatonicConfig = {
   minLeaseValue: 0.35,
   valueGamma: 1.0,
   idleOccupancyTarget: 0.7,
+  scaffolding: false,
+  taskTools: false,
+  noteTool: false,
 };
 
 function num(v: unknown, dflt: number): number {
@@ -150,6 +159,9 @@ export function parsePlatonicConfig(raw: unknown): PlatonicConfig {
     minLeaseValue: num(o.minLeaseValue, DEFAULT_PLATONIC_CONFIG.minLeaseValue),
     valueGamma: num(o.valueGamma, DEFAULT_PLATONIC_CONFIG.valueGamma),
     idleOccupancyTarget: num(o.idleOccupancyTarget, DEFAULT_PLATONIC_CONFIG.idleOccupancyTarget),
+    scaffolding: typeof o.scaffolding === "boolean" ? o.scaffolding : DEFAULT_PLATONIC_CONFIG.scaffolding,
+    taskTools: typeof o.taskTools === "boolean" ? o.taskTools : DEFAULT_PLATONIC_CONFIG.taskTools,
+    noteTool: typeof o.noteTool === "boolean" ? o.noteTool : DEFAULT_PLATONIC_CONFIG.noteTool,
   };
 }
 
@@ -164,6 +176,8 @@ export function validateConfig(raw: unknown): string[] {
     if (v === undefined) return;
     if (k === "evictionMode") {
       if (v !== "pressure" && v !== "off") warnings.push(`invalid platonic.evictionMode "${String(v)}" (expected "pressure" | "off")`);
+    } else if (typeof DEFAULT_PLATONIC_CONFIG[k as keyof PlatonicConfig] === "boolean") {
+      if (typeof v !== "boolean") warnings.push(`invalid platonic.${k} (expected boolean)`);
     } else if (typeof v !== "number" || !Number.isFinite(v)) {
       warnings.push(`invalid platonic.${k} (expected finite number)`);
     }

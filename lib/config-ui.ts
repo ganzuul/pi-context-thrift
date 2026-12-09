@@ -33,6 +33,9 @@ export const CONFIG_ROWS: ConfigRow[] = [
   { key: "maxFactRefs", label: "refs per fact line", kind: "int", step: 1, min: 1 },
   { key: "maxDigestRefs", label: "refs on digest line", kind: "int", step: 1, min: 1 },
   { key: "evictionMode", label: "eviction planner", kind: "enum", options: ["pressure", "off"] },
+  { key: "scaffolding", label: "render <problem-solving> rules", kind: "bool" },
+  { key: "taskTools", label: "register golden_task_* tools", kind: "bool" },
+  { key: "noteTool", label: "register golden_note tool", kind: "bool" },
 ];
 
 type Draft = Record<string, number | string | boolean>;

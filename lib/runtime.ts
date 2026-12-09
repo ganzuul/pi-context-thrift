@@ -142,6 +142,7 @@ export interface State {
   lastStatus?: string;
   task?: TaskRecord;
   deadEnds: Set<string>;
+  toolCallSigs: Map<string, string>;
   kvAnchor?: KvAnchor;
   contextEstimateFactor: number;
   contextEstimateModelKey?: string;
@@ -227,6 +228,7 @@ export function createRuntime(cfg: GoldenConfig, pcfg: PlatonicConfig): Runtime 
     evidence: emptyEvidenceTotals(),
     contextEstimateFactor: 1,
     deadEnds: new Set<string>(),
+    toolCallSigs: new Map<string, string>(),
   };
   const status = new StatusReporter();
   const facts = (): GoldenFact[] => factsFromEntries(state.entries);
@@ -257,6 +259,7 @@ export function resetSessionRuntime(rt: Runtime, abortActive: (reason: AbortReas
   state.lastCompactAt = undefined; state.lastEmergencyAt = undefined;
   state.outputTruncStreak = 0; state.lastStatus = undefined;
   state.task = undefined; state.deadEnds = new Set<string>();
+  state.toolCallSigs = new Map<string, string>();
   state.kvAnchor = undefined;
   state.contextEstimateFactor = 1; state.contextEstimateModelKey = undefined;
   state.pendingContextEstimate = undefined;

@@ -232,7 +232,7 @@ export default function platonicContextExtension(pi: ExtensionAPI): void {
         systemTokens: Math.round(Buffer.byteLength(system, "utf8") / 4) + Math.round(toolBytes / 4),
         usedTokens, idle: false, theta0: state.pcfg.minLeaseValue, gamma: state.pcfg.valueGamma, now: Date.now(),
       });
-      if (plan.applied && plan.evicted.length) {
+      if (plan.applied) {
         const only = new Set(plan.evicted.map((e) => e.id));
         res = applyPlatonicEjection(messages, ejectionCfg(), spent(), cov, facts(), { only });
       }
@@ -253,26 +253,33 @@ export default function platonicContextExtension(pi: ExtensionAPI): void {
 
     const last = state.entries[state.entries.length - 1];
     const usage = ctx.getContextUsage?.();
-    const statusText = contextStatusText({
-      window,
-      measuredTokens: state.kvAnchor?.tokens,
-      measuredPercent: usage?.percent ?? undefined,
-      wireTokens: Math.round(state.kvAnchor?.tokens ?? wireEst),
-      budgetTokens: window > 0
-        ? window - state.cfg.contextOutputReserveTokens - state.cfg.contextSafetyMarginTokens
-        : 0,
-      lastSeq: last?.seq,
-      lastKind: last?.kind,
-      payloads: Object.keys(payloadsFromEntries(state.entries)).length,
-      emergencyActive: emergencyFolded,
-      efficientCeiling: window ? bands.efficientCeiling : undefined,
-      emergencyFloor: window ? bands.emergencyFloor : undefined,
-      compactTool: availableTool("golden_compact"),
-      rememberTool: availableTool("golden_remember"),
-    });
-    state.lastStatus = statusText;
+    const payloadsCount = Object.keys(payloadsFromEntries(state.entries)).length;
+    const wireNow = Math.round(state.kvAnchor?.tokens ?? wireEst);
+    const shouldEmitStatus =
+      emergencyFolded ||
+      payloadsCount > 0 ||
+      (window > 0 && wireNow > bands.efficientCeiling * 0.75) ||
+      (typeof usage?.percent === "number" && usage.percent >= 50);
+    state.lastStatus = shouldEmitStatus
+      ? contextStatusText({
+          window,
+          measuredTokens: state.kvAnchor?.tokens,
+          measuredPercent: usage?.percent ?? undefined,
+          wireTokens: wireNow,
+          budgetTokens: window > 0
+            ? window - state.cfg.contextOutputReserveTokens - state.cfg.contextSafetyMarginTokens
+            : 0,
+          lastSeq: last?.seq,
+          lastKind: last?.kind,
+          payloads: payloadsCount,
+          emergencyActive: emergencyFolded,
+          efficientCeiling: window ? bands.efficientCeiling : undefined,
+          emergencyFloor: window ? bands.emergencyFloor : undefined,
+          compactTool: availableTool("golden_compact"),
+          rememberTool: availableTool("golden_remember"),
+        })
+      : undefined;
     {
-      const wireNow = Math.round(state.kvAnchor?.tokens ?? wireEst);
       if (emergencyFolded) status.say(ctx, "pressure", "context EMERGENCY — older output folded", "error", 60000);
       else if (window && wireNow > bands.efficientCeiling) status.say(ctx, "pressure", `context ${Math.round((wireNow / window) * 100)}% — compaction due`, "warn", 30000);
       else if (status.board.has("pressure")) { status.board.clear("pressure"); status.publish(ctx); }
@@ -291,8 +298,8 @@ export default function platonicContextExtension(pi: ExtensionAPI): void {
       out.push({
         role: "system",
         content: "<loop-catch>Turn-finishing hook: " +
-          (breakRequested ? "you emitted <loop_break/>; " : "no output (no write/edit/answer/golden_* progress) for " + streak + " turns; ") +
-          "STOP re-verifying. Finish the turn with one output (answer / tool call / golden_*). Do not repeat. " +
+          (breakRequested ? "you emitted <loop_break/>; " : "no output (no write/edit/answer progress) for " + streak + " turns; ") +
+          "STOP re-verifying. Finish the turn with a file edit/write or final answer; do not re-verify or add golden_* notes. " +
           "This hook never counts as output.</loop-catch>",
         timestamp: Date.now(),
       });
@@ -372,20 +379,26 @@ export default function platonicContextExtension(pi: ExtensionAPI): void {
     if (!state.cfg.enabled) return;
     const m = event.message as { role?: string; timestamp?: number; usage?: { input?: number; cacheRead?: number; cacheWrite?: number; output?: number };
       content?: { type?: string; name?: string; arguments?: unknown; id?: string }[]; };
-    if (state.task && m.role === "assistant") {
-      const t = state.task;
-      t.turns += 1;
+    if (m.role === "assistant") {
       const calls = Array.isArray(m.content) ? m.content.filter((b) => b?.type === "toolCall") : [];
-      t.toolCalls += calls.length;
-      t.tokensOut += m.usage?.output ?? 0;
-      t.tokensIn += m.usage?.input ?? 0;
-      t.cachedTokens += (m.usage?.cacheRead ?? 0) + (m.usage?.cacheWrite ?? 0);
+      for (const c of calls) {
+        if (c.id) state.toolCallSigs.set(c.id, deadEndSig(c.name ?? "tool", c.arguments ?? ""));
+      }
+      if (state.task) {
+        const t = state.task;
+        t.turns += 1;
+        t.toolCalls += calls.length;
+        t.tokensOut += m.usage?.output ?? 0;
+        t.tokensIn += m.usage?.input ?? 0;
+        t.cachedTokens += (m.usage?.cacheRead ?? 0) + (m.usage?.cacheWrite ?? 0);
+      }
     }
     const tr = m as unknown as { role?: string; isError?: boolean; toolName?: string; toolCallId?: string; content?: unknown };
     if (m.role === "toolResult") {
       const txt = (Array.isArray(tr.content) ? tr.content : []).map((c) => (c as { text?: string })?.text ?? "").join(" ");
       if (tr.isError) {
-        state.deadEnds.add(deadEndSig(tr.toolName ?? "tool", tr.toolCallId ?? ""));
+        const sig = (tr.toolCallId && state.toolCallSigs.get(tr.toolCallId)) || deadEndSig(tr.toolName ?? "tool", tr.toolCallId ?? "");
+        state.deadEnds.add(sig);
         if (state.task) state.task.deadEnds += 1;
       }
       if (isOutputTruncError(txt)) state.outputTruncStreak += 1;
